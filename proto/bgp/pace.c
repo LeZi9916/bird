@@ -11,12 +11,29 @@
 
 #include "nest/rt-index.h"
 
+#define PACE_BITS 10
+#define PACE_LEAF_BITS (1U << PACE_BITS)
+#define PACE_LEAF_WORDS (PACE_LEAF_BITS / 32)
+
+struct pace_bitmap_leaf {
+  u32 occupied;
+  u32 bits[PACE_LEAF_WORDS];
+};
+
+struct pace_bitmap {
+  struct pace_bitmap_leaf **leaf;
+  struct bmap occupied;
+  slab *slab;
+  uint size;
+};
+
 struct bgp_pace {
   struct bgp_channel *channel;
   struct rt_prefixes *table;
-  struct bmap announced;
-  struct bmap urgent;
-  struct bmap pending;
+  struct pace_bitmap announced;
+  struct pace_bitmap urgent;
+  struct pace_bitmap pending;
+  slab *bitmap_slab;
   u32 urgent_from;
   u32 pending_from;
   uint dirty;
@@ -31,19 +48,121 @@ static list STATIC_LIST_INIT(pace_waiters);
 static uint pace_total;
 static uint pace_peak;
 
-static u32
-pace_next(const struct bmap *map, u32 start)
+static void
+pace_bitmap_init(struct pace_bitmap *b, pool *p, slab *sl)
 {
-  for (uint i = start / 32; i < map->size / sizeof(u32); i++)
+  b->slab = sl;
+  b->size = 4;
+  b->leaf = mb_allocz(p, b->size * sizeof(*b->leaf));
+  bmap_init(&b->occupied, p, 4);
+}
+
+static void
+pace_bitmap_reset(struct pace_bitmap *b)
+{
+  for (uint i = 0; i < b->size; i++)
+    if (b->leaf[i])
+      sl_free(b->leaf[i]);
+
+  b->size = 4;
+  b->leaf = mb_realloc(b->leaf, b->size * sizeof(*b->leaf));
+  memset(b->leaf, 0, b->size * sizeof(*b->leaf));
+  bmap_reset(&b->occupied, 4);
+}
+
+static inline bool
+pace_bitmap_test(const struct pace_bitmap *b, u32 id)
+{
+  uint i = id >> PACE_BITS;
+  return (i < b->size) && b->leaf[i] && BIT32_TEST(b->leaf[i]->bits, id % PACE_LEAF_BITS);
+}
+
+static void
+pace_bitmap_set(struct pace_bitmap *b, u32 id)
+{
+  uint i = id >> PACE_BITS;
+  if (i >= b->size)
   {
-    u32 bits = map->data[i];
+    uint old_size = b->size;
+    while (i >= b->size)
+      b->size *= 2;
+    b->leaf = mb_realloc(b->leaf, b->size * sizeof(*b->leaf));
+    memset(b->leaf + old_size, 0, (b->size - old_size) * sizeof(*b->leaf));
+  }
+
+  struct pace_bitmap_leaf *leaf = b->leaf[i];
+  if (!leaf)
+  {
+    leaf = b->leaf[i] = sl_allocz(b->slab);
+    bmap_set(&b->occupied, i);
+  }
+  uint offset = id % PACE_LEAF_BITS;
+  BIT32_SET(leaf->bits, offset);
+  leaf->occupied |= 1U << (offset / 32);
+}
+
+static void
+pace_bitmap_clear(struct pace_bitmap *b, u32 id)
+{
+  uint i = id >> PACE_BITS;
+  uint offset = id % PACE_LEAF_BITS;
+  struct pace_bitmap_leaf *leaf = b->leaf[i];
+  ASSERT(leaf && BIT32_TEST(leaf->bits, offset));
+  BIT32_CLR(leaf->bits, offset);
+  if (!leaf->bits[offset / 32])
+  {
+    leaf->occupied &= ~(1U << (offset / 32));
+    if (!leaf->occupied)
+    {
+      bmap_clear(&b->occupied, i);
+      b->leaf[i] = NULL;
+      sl_free(leaf);
+    }
+  }
+}
+
+/* Return ~0U for end of scan; bit zero is a valid page number. */
+static u32
+pace_next_page(const struct bmap *b, u32 start)
+{
+  for (uint i = start / 32; i < b->size / sizeof(u32); i++)
+  {
+    u32 bits = b->data[i];
     if (i == start / 32)
       bits &= ~0U << (start % 32);
     if (bits)
-      return i * 32 + __builtin_ctz(bits);
+      return i * 32 + u32_ctz(bits);
   }
+  return ~0U;
+}
 
+static u32
+pace_next(const struct pace_bitmap *b, u32 start)
+{
+  const uint from = start >> PACE_BITS;
+  for (u32 i = pace_next_page(&b->occupied, from); i != ~0U; i = pace_next_page(&b->occupied, i + 1))
+  {
+    const struct pace_bitmap_leaf *leaf = b->leaf[i];
+    uint offset = (i == from) ? (start % PACE_LEAF_BITS) : 0;
+    u32 words = leaf->occupied & (~0U << (offset / 32));
+    while (words)
+    {
+      uint word = u32_ctz(words);
+      u32 bits = leaf->bits[word];
+      if (word == offset / 32)
+	bits &= ~0U << (offset % 32);
+      if (bits)
+	return (i << PACE_BITS) + word * 32 + u32_ctz(bits);
+      words &= words - 1;
+    }
+  }
   return 0;
+}
+
+static inline size_t
+pace_bitmap_size(const struct pace_bitmap *b)
+{
+  return mb_allocated_size(b->size * sizeof(*b->leaf)) + mb_allocated_size(b->occupied.size);
 }
 
 static void
@@ -126,18 +245,18 @@ pace_defer(struct channel *C, const net_addr *addr, int present)
   if (!id && !present)
     return;
 
-  if (bmap_test(&p->announced, id))
+  if (pace_bitmap_test(&p->announced, id))
   {
-    if (bmap_test(&p->urgent, id))
+    if (pace_bitmap_test(&p->urgent, id))
       return;
-    bmap_set(&p->urgent, id);
+    pace_bitmap_set(&p->urgent, id);
     p->urgent_from = MIN(p->urgent_from, id);
   }
-  else if (bmap_test(&p->pending, id))
+  else if (pace_bitmap_test(&p->pending, id))
   {
     if (!present)
     {
-      bmap_clear(&p->pending, id);
+      pace_bitmap_clear(&p->pending, id);
       p->dirty--;
       rt_prefix_put(t, id);
     }
@@ -151,7 +270,7 @@ pace_defer(struct channel *C, const net_addr *addr, int present)
       rt_prefix_lock(t, id);
     else
       id = rt_prefix_get(t, addr);
-    bmap_set(&p->pending, id);
+    pace_bitmap_set(&p->pending, id);
     p->pending_from = MIN(p->pending_from, id);
   }
 
@@ -168,7 +287,7 @@ pace_exported(struct channel *C, const rte *r)
     return 0;
 
   u32 id = rt_prefix_find(p->table, r->net->n.addr);
-  return id && bmap_test(&p->announced, id) && !bmap_test(&p->urgent, id);
+  return id && pace_bitmap_test(&p->announced, id) && !pace_bitmap_test(&p->urgent, id);
 }
 
 void
@@ -177,9 +296,10 @@ bgp_pace_start(struct bgp_channel *c)
   struct bgp_pace *p = c->pace = mb_allocz(c->pool, sizeof(*p));
   p->channel = c;
   p->table = rt_prefixes_lock(c->c.table);
-  bmap_init(&p->announced, c->pool, 16);
-  bmap_init(&p->urgent, c->pool, 16);
-  bmap_init(&p->pending, c->pool, 16);
+  p->bitmap_slab = sl_new(c->pool, sizeof(struct pace_bitmap_leaf));
+  pace_bitmap_init(&p->announced, c->pool, p->bitmap_slab);
+  pace_bitmap_init(&p->urgent, c->pool, p->bitmap_slab);
+  pace_bitmap_init(&p->pending, c->pool, p->bitmap_slab);
   p->urgent_from = p->pending_from = ~0U;
   c->c.exported = pace_exported;
   c->c.defer_export = pace_defer;
@@ -201,9 +321,9 @@ bgp_pace_reset(struct bgp_channel *c)
   for (u32 id = pace_next(&p->pending, 1); id; id = pace_next(&p->pending, id + 1))
     rt_prefix_put(p->table, id);
 
-  bmap_reset(&p->announced, p->announced.size);
-  bmap_reset(&p->urgent, p->urgent.size);
-  bmap_reset(&p->pending, p->pending.size);
+  pace_bitmap_reset(&p->announced);
+  pace_bitmap_reset(&p->urgent);
+  pace_bitmap_reset(&p->pending);
   p->urgent_from = p->pending_from = ~0U;
   p->dirty = 0;
 }
@@ -220,6 +340,13 @@ bgp_pace_stop(struct bgp_channel *c)
   c->c.defer_export = NULL;
   c->c.exported = NULL;
 
+  struct pace_bitmap *maps[] = { &p->announced, &p->urgent, &p->pending };
+  for (uint i = 0; i < ARRAY_SIZE(maps); i++)
+  {
+    mb_free(maps[i]->leaf);
+    bmap_free(&maps[i]->occupied);
+  }
+  rfree(p->bitmap_slab);
   rt_prefixes_unlock(p->table);
 }
 
@@ -254,18 +381,18 @@ bgp_pace_fill(struct bgp_channel *c)
 
     if (urgent)
     {
-      bmap_clear(&p->urgent, id);
+      pace_bitmap_clear(&p->urgent, id);
       p->urgent_from = id + 1;
     }
     else
     {
-      bmap_clear(&p->pending, id);
+      pace_bitmap_clear(&p->pending, id);
       p->pending_from = id + 1;
     }
 
     if (result)
     {
-      bmap_set(&p->announced, id);
+      pace_bitmap_set(&p->announced, id);
       c->c.stats.exp_updates_accepted++;
       if (!urgent)
 	c->c.stats.exp_routes++;
@@ -274,7 +401,7 @@ bgp_pace_fill(struct bgp_channel *c)
     {
       if (urgent)
       {
-	bmap_clear(&p->announced, id);
+	pace_bitmap_clear(&p->announced, id);
 	c->c.stats.exp_withdraws_accepted++;
 	c->c.stats.exp_routes--;
       }
@@ -304,6 +431,9 @@ bgp_pace_show(struct bgp_channel *c)
   struct bgp_pace *p = c->pace;
   cli_msg(-1006, "    Export pacing %s: %u bytes queued, %u peak, %u pending, %u pauses",
 	  c->c.name, p->queue_bytes, p->queue_peak, p->dirty, p->pauses);
-  cli_msg(-1006, "      Shared prefix registry: %lu bytes; total queues: %u bytes, %u peak",
-	  (unsigned long) rt_prefixes_size(p->table), pace_total, pace_peak);
+  struct resmem leaves = rmemsize((resource *) p->bitmap_slab);
+  size_t bitmaps = leaves.effective + leaves.overhead + pace_bitmap_size(&p->announced) +
+    pace_bitmap_size(&p->urgent) + pace_bitmap_size(&p->pending);
+  cli_msg(-1006, "      Shared prefix registry: %lu bytes; channel bitmaps: %lu bytes; total queues: %u bytes, %u peak",
+	  (unsigned long) rt_prefixes_size(p->table), (unsigned long) bitmaps, pace_total, pace_peak);
 }
