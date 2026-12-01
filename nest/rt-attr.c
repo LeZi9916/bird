@@ -826,6 +826,46 @@ ea_same(ea_list *x, ea_list *y)
   }
 }
 
+/* Attribute lists and small attribute payloads mostly have a few common
+ * sizes. Slabs avoid a separate resource header for every cached object. */
+#define EA_SLAB_STEP 16
+#define EA_SLAB_MAX 512
+static slab *ea_slabs[EA_SLAB_MAX / EA_SLAB_STEP];
+
+static inline uint
+ea_slab_size(uint size)
+{
+  return (size <= EA_SLAB_MAX) ? BIRD_ALIGN(size, EA_SLAB_STEP) : 0;
+}
+
+static inline size_t
+ea_allocation_size(uint size)
+{
+  return ea_slab_size(size) ?: mb_allocated_size(size);
+}
+
+static void *
+ea_allocate(uint size)
+{
+  uint rounded = ea_slab_size(size);
+  if (!rounded)
+    return mb_alloc(rta_pool, size);
+
+  slab **s = ea_slabs + rounded / EA_SLAB_STEP - 1;
+  if (!*s)
+    *s = sl_new(rta_pool, rounded);
+  return sl_alloc(*s);
+}
+
+static inline void
+ea_release(void *data, uint slab_size)
+{
+  if (slab_size)
+    sl_free(data);
+  else
+    mb_free(data);
+}
+
 #ifdef CONFIG_BGP
 
 /* The normalized list owns one reference to each shared value it uses. */
@@ -876,7 +916,7 @@ ea_shared_get(uint id, const adata *ad)
 
   if (!s)
   {
-    s = mb_alloc(rta_pool, sizeof(*s) + ad->length);
+    s = ea_allocate(sizeof(*s) + ad->length);
     s->refs = 0;
     s->id = id;
     s->hash = hash;
@@ -897,7 +937,7 @@ ea_shared_put(const adata *ad)
     return;
 
   HASH_REMOVE2(ea_shared_hash, ESH, rta_pool, s);
-  mb_free(s);
+  ea_release(s, ea_slab_size(sizeof(*s) + ad->length));
 }
 
 #endif
@@ -1009,7 +1049,7 @@ ea_list_copy(ea_list *o, uint hash, ea_list *base UNUSED)
     delta.list = (ea_list) { .next = base, .flags = EALF_SORTED | EALF_DELTA,
 			     .bgp_community_flags = base->bgp_community_flags,
 			     .count = ea_make_delta(o, base, delta.deltas) };
-    if (delta.list.count && (mb_allocated_size(ea_storage_size(&delta.list)) < mb_allocated_size(size)))
+    if (delta.list.count && (ea_allocation_size(ea_storage_size(&delta.list)) < ea_allocation_size(size)))
     {
       o = &delta.list;
       size = ea_storage_size(o);
@@ -1018,13 +1058,14 @@ ea_list_copy(ea_list *o, uint hash, ea_list *base UNUSED)
   }
 #endif
 
-  cached = mb_alloc(rta_pool, size);
+  cached = ea_allocate(size);
   cached->refs = 1;
   cached->hash = hash;
   ea_list *n = &cached->list;
   uint header = sizeof(ea_list) + sizeof(eattr) * o->count;
   memcpy(n, o, header);
   n->flags |= EALF_CACHED;
+  n->cache_size = ea_slab_size(size);
   if (!(n->flags & EALF_DELTA))
     n->bgp_community_flags = 0;
 
@@ -1073,7 +1114,7 @@ ea_free(ea_list *list)
 #endif
   if (list->flags & EALF_DELTA)
     ea_free(list->next);
-  mb_free(cached);
+  ea_release(cached, list->cache_size);
 }
 
 static int
@@ -1670,6 +1711,7 @@ void
 rta_init(void)
 {
   rta_pool = rp_new(&root_pool, "Attributes");
+  memset(ea_slabs, 0, sizeof(ea_slabs));
   HASH_INIT(ea_cached_hash, rta_pool, 6);
 #ifdef CONFIG_BGP
   HASH_INIT(ea_shared_hash, rta_pool, 6);

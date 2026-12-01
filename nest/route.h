@@ -602,6 +602,7 @@ typedef struct ea_list {
   byte flags;				/* Flags: EALF_... */
   byte bgp_community_flags;	/* Well-known communities in a cached list */
   word count;				/* Number of attributes */
+  word cache_size;			/* Allocated slab size (cached lists only, zero for large objects) */
   eattr attrs[0];			/* Attribute definitions themselves */
 } ea_list;
 
