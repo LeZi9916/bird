@@ -3249,8 +3249,9 @@ static int
 rte_update_in_compact(struct channel *c, const net_addr *addr, rte *new, struct rte_src *src)
 {
   rtable *tab = c->in_table;
-  u32 prefix = rt_compact_prefix(tab, addr);
-  u32 *pos = rt_compact_find(tab, prefix, src);
+  bool new_prefix = 0;
+  u32 prefix = new ? rt_compact_acquire(tab, addr, &new_prefix) : rt_compact_prefix(tab, addr);
+  u32 *pos = new_prefix ? NULL : rt_compact_find(tab, prefix, src);
   u32 id = pos ? *pos : 0;
   struct rt_compact_view before, after;
   bool notify = !EMPTY_LIST(tab->channels);
@@ -3318,11 +3319,13 @@ rte_update_in_compact(struct channel *c, const net_addr *addr, rte *new, struct 
       net_copy(after.network.n.addr, addr);
       new->net = &after.network;
       rte_trace_in(D_FILTERS, c, new, "ignored [limit]");
+      if (new_prefix)
+	rt_compact_release(tab, prefix);
       goto ignore;
     }
   }
 
-  id = rt_compact_insert(tab, addr, &prefix, pos, new);
+  id = rt_compact_insert(tab, prefix, pos, new);
   if (notify)
   {
     rt_compact_view(tab, prefix, id, &after);

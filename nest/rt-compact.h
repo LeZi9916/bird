@@ -26,10 +26,12 @@ struct rt_compact_view {
 void rt_compact_setup(rtable *tab, struct channel *c);
 void rt_compact_destroy(rtable *tab);
 u32 rt_compact_prefix(rtable *tab, const net_addr *addr);
+u32 rt_compact_acquire(rtable *tab, const net_addr *addr, bool *new_prefix);
+void rt_compact_release(rtable *tab, u32 prefix);
 u32 rt_compact_route(rtable *tab, const net_addr *addr);
 u32 *rt_compact_find(rtable *tab, u32 prefix, struct rte_src *src);
 struct rt_compact_route *rt_compact_entry(rtable *tab, u32 id);
-u32 rt_compact_insert(rtable *tab, const net_addr *addr, u32 *prefix, u32 *pos, const rte *r);
+u32 rt_compact_insert(rtable *tab, u32 prefix, u32 *pos, const rte *r);
 void rt_compact_remove(rtable *tab, u32 prefix, u32 *pos);
 void rt_compact_view(rtable *tab, u32 prefix, u32 id, struct rt_compact_view *view);
 void rt_compact_iter_start(rtable *tab, struct rt_compact_iter *it);

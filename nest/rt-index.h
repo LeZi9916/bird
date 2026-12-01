@@ -9,18 +9,31 @@
 
 #include "lib/bitmap.h"
 
+#define RT_PAGE_BITS 7
+#define RT_PAGE_SLOTS (1U << RT_PAGE_BITS)
+
+struct rt_page {
+  u32 count, free;
+  u64 data[];
+};
+
 struct rt_pages {
   pool *pool;
   struct rt_page **pages;
   struct hmap full;
-  uint size, used, stride;
+  uint size, used, stride, hint;
 };
 
 void rt_pages_init(struct rt_pages *s, pool *p, uint stride);
-void rt_pages_free(struct rt_pages *s);
 u32 rt_pages_alloc(struct rt_pages *s);
 void rt_pages_release(struct rt_pages *s, u32 id);
-void *rt_pages_get(const struct rt_pages *s, u32 id);
+static inline void *
+rt_pages_get(const struct rt_pages *s, u32 id)
+{
+  ASSERT(id && ((id - 1) >> RT_PAGE_BITS) < s->size);
+  struct rt_page *p = s->pages[(id - 1) >> RT_PAGE_BITS];
+  return (byte *) p->data + s->stride * ((id - 1) % RT_PAGE_SLOTS);
+}
 size_t rt_pages_size(const struct rt_pages *s);
 
 struct rt_prefixes *rt_prefixes_lock(struct rtable *t);

@@ -1417,7 +1417,7 @@ static void
 rta_alloc_hash(void)
 {
   rta_hash_table = mb_allocz(rta_pool, sizeof(rta *) * rta_cache_size);
-  if (rta_cache_size < 32768)
+  if (rta_cache_size < (1U << 22))
     rta_cache_limit = rta_cache_size * 2;
   else
     rta_cache_limit = ~0;
@@ -1480,21 +1480,18 @@ rta_insert(rta *r)
 {
   uint h = r->hash_key & rta_cache_mask;
   r->next = rta_hash_table[h];
-  if (r->next)
-    r->next->pprev = &r->next;
-  r->pprev = &rta_hash_table[h];
   rta_hash_table[h] = r;
 }
 
 static void
-rta_rehash(void)
+rta_rehash(uint size)
 {
   uint ohs = rta_cache_size;
   uint h;
   rta *r, *n;
   rta **oht = rta_hash_table;
 
-  rta_cache_size = 2*rta_cache_size;
+  rta_cache_size = size;
   DBG("Rehashing rta cache from %d to %d entries.\n", ohs, rta_cache_size);
   rta_alloc_hash();
   for(h=0; h<ohs; h++)
@@ -1542,7 +1539,7 @@ rta_lookup_base(rta *o, ea_list *base)
   rta_insert(r);
 
   if (++rta_cache_count > rta_cache_limit)
-    rta_rehash();
+    rta_rehash(2 * rta_cache_size);
 
   return r;
 }
@@ -1558,9 +1555,13 @@ rta__free(rta *a)
 {
   ASSERT(rta_cache_count && a->cached);
   rta_cache_count--;
-  *a->pprev = a->next;
-  if (a->next)
-    a->next->pprev = a->pprev;
+  rta **pos = &rta_hash_table[a->hash_key & rta_cache_mask];
+  while (*pos != a)
+    pos = &(*pos)->next;
+  *pos = a->next;
+
+  if ((rta_cache_size > 32) && (rta_cache_count < rta_cache_size / 4))
+    rta_rehash(rta_cache_size / 2);
   rt_unlock_hostentry(a->hostentry);
   if (a->nh.next)
     nexthop_free(a->nh.next);

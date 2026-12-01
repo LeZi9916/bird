@@ -74,6 +74,26 @@ rt_compact_prefix(rtable *tab, const net_addr *addr)
   return head && *head ? prefix : 0;
 }
 
+/* Reserve a reference only if this channel has no routes for the key yet.
+ * The caller transfers it to the new head or releases it on rejection. */
+u32
+rt_compact_acquire(rtable *tab, const net_addr *addr, bool *new_prefix)
+{
+  struct rt_prefixes *prefixes = tab->compact->prefixes;
+  u32 prefix = rt_prefix_get(prefixes, addr);
+  const u32 *head = compact_head(tab, prefix);
+  *new_prefix = !head || !*head;
+  if (!*new_prefix)
+    rt_prefix_put(prefixes, prefix);
+  return prefix;
+}
+
+void
+rt_compact_release(rtable *tab, u32 prefix)
+{
+  rt_prefix_put(tab->compact->prefixes, prefix);
+}
+
 u32
 rt_compact_route(rtable *tab, const net_addr *addr)
 {
@@ -108,14 +128,12 @@ rt_compact_find(rtable *tab, u32 prefix, struct rte_src *src)
 }
 
 u32
-rt_compact_insert(rtable *tab, const net_addr *addr, u32 *prefix, u32 *pos, const rte *r)
+rt_compact_insert(rtable *tab, u32 prefix, u32 *pos, const rte *r)
 {
   struct rt_compact *s = tab->compact;
-  uint index;
-  if (!*prefix)
+  if (!pos)
   {
-    *prefix = rt_prefix_get(s->prefixes, addr);
-    index = *prefix >> HEAD_PAGE_BITS;
+    uint index = prefix >> HEAD_PAGE_BITS;
     if (index >= s->size)
     {
       uint old_size = s->size;
@@ -131,7 +149,7 @@ rt_compact_insert(rtable *tab, const net_addr *addr, u32 *prefix, u32 *pos, cons
       s->used++;
     }
     s->heads[index]->count++;
-    pos = compact_head(tab, *prefix);
+    pos = compact_head(tab, prefix);
     ASSERT(!*pos);
     tab->fib.entries++;
   }
