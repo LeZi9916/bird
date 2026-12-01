@@ -322,6 +322,12 @@ struct mblock {
   byte data[0];
 };
 
+size_t
+mb_allocated_size(unsigned size)
+{
+  return sizeof(struct mblock) + ALLOC_OVERHEAD + size;
+}
+
 static void mbl_free(resource *r UNUSED)
 {
 }
@@ -349,7 +355,7 @@ mbl_memsize(resource *r)
   struct mblock *m = (struct mblock *) r;
   return (struct resmem) {
     .effective = m->size,
-    .overhead = ALLOC_OVERHEAD + sizeof(struct mblock),
+    .overhead = mb_allocated_size(0),
   };
 }
 

@@ -135,7 +135,7 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d)
 
       if (d->export_mode == RSEM_EXPORTED)
         {
-	  if (!bmap_test(&ec->export_map, ee->id))
+	  if (!(ec->exported ? ec->exported(ec, ee) : bmap_test(&ec->export_map, ee->id)))
 	    goto skip;
 
 	  // if (ec->ra_mode != RA_ANY)

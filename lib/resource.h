@@ -62,6 +62,7 @@ extern pool root_pool;
 
 void *mb_alloc(pool *, unsigned size) ALLOC_SIZE(2);
 void *mb_allocz(pool *, unsigned size) ALLOC_SIZE(2);
+size_t mb_allocated_size(unsigned size);
 void *mb_realloc(void *m, unsigned size) ALLOC_SIZE(2);
 void mb_free(void *);
 

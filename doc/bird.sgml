@@ -3078,6 +3078,7 @@ protocol bgp [<name>] {
 		igp table <name>;
 		import table <switch>;
 		export table <switch>;
+		export pacing <switch>;
 		secondary <switch>;
 		validate <switch>;
 		base table <name>;
@@ -3987,6 +3988,23 @@ allowed in dynamic BGP instances (those configured with <cf/neighbor range/).
 	routes after export filter processing, so they can be examined later by
 	<cf/show route/, and can be used to eliminate unnecessary updates or
 	withdraws. Default: off.
+
+	<tag><label id="bgp-export-pacing">export pacing <m/switch/</tag>
+	Compact pending changes and pace BGP unicast updates to slow neighbors.
+	Only the latest state of each pending prefix is evaluated when the
+	channel has room to send. Feed cursors resume once the send queues drain.
+	The queued UPDATE objects are limited to 1 MiB per paced channel and 4 MiB
+	across paced channels, with separate compact tracking for pending and
+	submitted prefixes. <cf/show protocols all/ reports both kinds of state.
+	<cf/show route exported/ displays current best routes submitted to the
+	queue whose updates are not deferred.
+
+	This option is available for IPv4 and IPv6 unicast with best-route export.
+	It is incompatible with <cf/secondary/, ADD-PATH TX, <cf/export table/
+	and <cf/export limit/. Changing the setting restarts the BGP session.
+	Export acceptance and rejection counters reflect the coalesced updates
+	evaluated for transmission.
+	Default: off.
 
 	<tag><label id="bgp-secondary">secondary <m/switch/</tag>
 	Usually, if an export filter rejects a selected route, no other route is

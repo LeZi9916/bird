@@ -1640,10 +1640,18 @@ bgp_finish_attrs(struct bgp_parse_state *s, rta *a)
 
 HASH_DEFINE_REHASH_FN(RBH, struct bgp_bucket)
 
+static inline uint
+bgp_hash_bytes(uint size)
+{
+  return mb_allocated_size(size * sizeof(void *));
+}
+
 void
 bgp_init_bucket_table(struct bgp_channel *c)
 {
-  HASH_INIT(c->bucket_hash, c->pool, 8);
+  HASH_INIT(c->bucket_hash, c->pool, c->pace ? 4 : 8);
+  if (c->pace)
+    bgp_pace_charge(c, bgp_hash_bytes(HASH_SIZE(c->bucket_hash)));
 
   init_list(&c->bucket_queue);
   c->withdraw_bucket = NULL;
@@ -1652,56 +1660,58 @@ bgp_init_bucket_table(struct bgp_channel *c)
 void
 bgp_free_bucket_table(struct bgp_channel *c)
 {
+  uint size = bgp_hash_bytes(HASH_SIZE(c->bucket_hash));
   HASH_FREE(c->bucket_hash);
 
   struct bgp_bucket *b;
   WALK_LIST_FIRST(b, c->bucket_queue)
   {
     rem_node(&b->send_node);
+    size += b->allocation;
     mb_free(b);
   }
 
+  if (c->withdraw_bucket)
+    size += c->withdraw_bucket->allocation;
   mb_free(c->withdraw_bucket);
   c->withdraw_bucket = NULL;
+  if (c->pace)
+    bgp_pace_charge(c, -(int) size);
 }
 
-static struct bgp_bucket *
-bgp_get_bucket(struct bgp_channel *c, ea_list *new)
+static uint
+bgp_bucket_size(const ea_list *attrs)
 {
-  /* Hash and lookup */
-  u32 hash = ea_hash(new);
-  struct bgp_bucket *b = HASH_FIND(c->bucket_hash, RBH, new, hash);
-
-  if (b)
-    return b;
-
-  uint ea_size = sizeof(ea_list) + new->count * sizeof(eattr);
-  uint ea_size_aligned = BIRD_ALIGN(ea_size, CPU_STRUCT_ALIGN);
-  uint size = sizeof(struct bgp_bucket) + ea_size_aligned;
-  uint i;
-  byte *dest;
-
-  /* Gather total size of non-inline attributes */
-  for (i = 0; i < new->count; i++)
+  uint ea_size = sizeof(ea_list) + attrs->count * sizeof(eattr);
+  uint size = sizeof(struct bgp_bucket) + BIRD_ALIGN(ea_size, CPU_STRUCT_ALIGN);
+  for (uint i = 0; i < attrs->count; i++)
   {
-    eattr *a = &new->attrs[i];
+    const eattr *a = &attrs->attrs[i];
 
     if (!(a->type & EAF_EMBEDDED))
       size += BIRD_ALIGN(sizeof(struct adata) + a->u.ptr->length, CPU_STRUCT_ALIGN);
   }
 
-  /* Create the bucket */
-  b = mb_alloc(c->pool, size);
+  return size;
+}
+
+static struct bgp_bucket *
+bgp_new_bucket(struct bgp_channel *c, ea_list *new, uint hash, uint size)
+{
+  uint ea_size = sizeof(ea_list) + new->count * sizeof(eattr);
+  struct bgp_bucket *b = mb_alloc(c->pool, size);
   *b = (struct bgp_bucket) { };
   init_list(&b->prefixes);
   b->hash = hash;
+  if (c->pace)
+    b->allocation = mb_allocated_size(size);
 
   /* Copy list of extended attributes */
   memcpy(b->eattrs, new, ea_size);
-  dest = ((byte *) b->eattrs) + ea_size_aligned;
+  byte *dest = ((byte *) b->eattrs) + BIRD_ALIGN(ea_size, CPU_STRUCT_ALIGN);
 
   /* Copy values of non-inline attributes */
-  for (i = 0; i < new->count; i++)
+  for (uint i = 0; i < new->count; i++)
   {
     eattr *a = &b->eattrs->attrs[i];
 
@@ -1717,9 +1727,22 @@ bgp_get_bucket(struct bgp_channel *c, ea_list *new)
 
   /* Insert the bucket to send queue and bucket hash */
   add_tail(&c->bucket_queue, &b->send_node);
+  uint old_size = HASH_SIZE(c->bucket_hash);
   HASH_INSERT2(c->bucket_hash, RBH, c->pool, b);
+  if (c->pace)
+    bgp_pace_charge(c, b->allocation + (HASH_SIZE(c->bucket_hash) - old_size) * sizeof(void *));
 
   return b;
+}
+
+#define BGP_WITHDRAW_BUCKET_SIZE (sizeof(struct bgp_bucket) + sizeof(ea_list))
+
+static struct bgp_bucket *
+bgp_get_bucket(struct bgp_channel *c, ea_list *attrs)
+{
+  u32 hash = ea_hash(attrs);
+  struct bgp_bucket *b = HASH_FIND(c->bucket_hash, RBH, attrs, hash);
+  return b ?: bgp_new_bucket(c, attrs, hash, bgp_bucket_size(attrs));
 }
 
 static struct bgp_bucket *
@@ -1727,8 +1750,13 @@ bgp_get_withdraw_bucket(struct bgp_channel *c)
 {
   if (!c->withdraw_bucket)
   {
-    c->withdraw_bucket = mb_allocz(c->pool, sizeof(struct bgp_bucket) + sizeof(ea_list));
+    c->withdraw_bucket = mb_allocz(c->pool, BGP_WITHDRAW_BUCKET_SIZE);
     init_list(&c->withdraw_bucket->prefixes);
+    if (c->pace)
+    {
+      c->withdraw_bucket->allocation = mb_allocated_size(BGP_WITHDRAW_BUCKET_SIZE);
+      bgp_pace_charge(c, c->withdraw_bucket->allocation);
+    }
   }
 
   return c->withdraw_bucket;
@@ -1737,9 +1765,13 @@ bgp_get_withdraw_bucket(struct bgp_channel *c)
 void
 bgp_free_bucket(struct bgp_channel *c, struct bgp_bucket *b)
 {
+  uint old_size = HASH_SIZE(c->bucket_hash);
+  uint allocation = b->allocation;
   rem_node(&b->send_node);
   HASH_REMOVE2(c->bucket_hash, RBH, c->pool, b);
   mb_free(b);
+  if (c->pace)
+    bgp_pace_charge(c, -(int) (allocation + (old_size - HASH_SIZE(c->bucket_hash)) * sizeof(void *)));
 }
 
 void
@@ -1785,7 +1817,12 @@ HASH_DEFINE_REHASH_FN(PXH, struct bgp_prefix)
 void
 bgp_init_prefix_table(struct bgp_channel *c)
 {
-  HASH_INIT(c->prefix_hash, c->pool, 8);
+  HASH_INIT(c->prefix_hash, c->pool, c->pace ? 4 : 8);
+  if (c->pace)
+  {
+    bgp_pace_charge(c, bgp_hash_bytes(HASH_SIZE(c->prefix_hash)));
+    return;
+  }
 
   uint alen = net_addr_length[c->c.net_type];
   c->prefix_slab = alen ? sl_new(c->pool, sizeof(struct bgp_prefix) + alen) : NULL;
@@ -1794,17 +1831,37 @@ bgp_init_prefix_table(struct bgp_channel *c)
 void
 bgp_free_prefix_table(struct bgp_channel *c)
 {
+  if (c->pace)
+  {
+    uint size = bgp_hash_bytes(HASH_SIZE(c->prefix_hash));
+    HASH_WALK_DELSAFE(c->prefix_hash, next, px)
+    {
+      size += mb_allocated_size(sizeof(*px) + px->net->length);
+      mb_free(px);
+    }
+    HASH_WALK_DELSAFE_END;
+    HASH_FREE(c->prefix_hash);
+    bgp_pace_charge(c, -(int) size);
+    return;
+  }
+
   HASH_FREE(c->prefix_hash);
 
   rfree(c->prefix_slab);
   c->prefix_slab = NULL;
 }
 
-static struct bgp_prefix *
-bgp_get_prefix(struct bgp_channel *c, net_addr *net, u32 path_id)
+static inline u32
+bgp_prefix_key(const net_addr *net, u32 path_id)
 {
   /* We must use a different hash function than the rtable */
-  u32 hash = u32_hash(net_hash(net) ^ u32_hash(path_id));
+  return u32_hash(net_hash(net) ^ u32_hash(path_id));
+}
+
+static struct bgp_prefix *
+bgp_get_prefix(struct bgp_channel *c, const net_addr *net, u32 path_id)
+{
+  u32 hash = bgp_prefix_key(net, path_id);
   struct bgp_prefix *px = HASH_FIND(c->prefix_hash, PXH, net, path_id, hash);
 
   if (px)
@@ -1823,7 +1880,11 @@ bgp_get_prefix(struct bgp_channel *c, net_addr *net, u32 path_id)
   px->path_id = path_id;
   net_copy(px->net, net);
 
+  uint old_size = HASH_SIZE(c->prefix_hash);
   HASH_INSERT2(c->prefix_hash, PXH, c->pool, px);
+  if (c->pace)
+    bgp_pace_charge(c, mb_allocated_size(sizeof(*px) + net->length) +
+		    (HASH_SIZE(c->prefix_hash) - old_size) * sizeof(void *));
 
   return px;
 }
@@ -1831,6 +1892,8 @@ bgp_get_prefix(struct bgp_channel *c, net_addr *net, u32 path_id)
 void
 bgp_free_prefix(struct bgp_channel *c, struct bgp_prefix *px)
 {
+  uint old_size = HASH_SIZE(c->prefix_hash);
+  uint size = sizeof(*px) + px->net->length;
   rem_node(&px->buck_node);
   HASH_REMOVE2(c->prefix_hash, PXH, c->pool, px);
 
@@ -1838,6 +1901,10 @@ bgp_free_prefix(struct bgp_channel *c, struct bgp_prefix *px)
     sl_free(px);
   else
     mb_free(px);
+
+  if (c->pace)
+    bgp_pace_charge(c, -(int) (mb_allocated_size(size) +
+		     (old_size - HASH_SIZE(c->prefix_hash)) * sizeof(void *)));
 }
 
 
@@ -2132,6 +2199,65 @@ bgp_update_attrs(struct bgp_proto *p, struct bgp_channel *c, rte *e, ea_list *at
 
   /* Apply per-attribute export hooks for validatation and normalization */
   return bgp_export_attrs(&s, attrs);
+}
+
+int
+bgp_pace_update(struct bgp_channel *c, const net_addr *addr, rte *rt, bool announced)
+{
+  struct bgp_proto *p = (void *) c->c.proto;
+  ea_list *attrs = rt ? bgp_update_attrs(p, c, rt, rt->attrs->eattrs, tmp_linpool) : NULL;
+  uint size = 0;
+  uint hash = 0;
+  struct bgp_bucket *bucket = NULL;
+
+  if (attrs)
+  {
+    hash = ea_hash(attrs);
+    bucket = HASH_FIND(c->bucket_hash, RBH, attrs, hash);
+    if (!bucket)
+      size = bgp_bucket_size(attrs);
+
+    /* Even an extended BGP message is much smaller than this allocation. */
+    if (size > BGP_PACE_LOW)
+      attrs = NULL;
+  }
+
+  if (!attrs && !announced)
+    return 0;
+
+  uint extra = 0;
+  if (attrs && !bucket)
+  {
+    extra += mb_allocated_size(size);
+    uint slots = HASH_SIZE(c->bucket_hash);
+    if ((c->bucket_hash.count == 2 * slots) && (c->bucket_hash.order < 20))
+      extra += bgp_hash_bytes(4 * slots);
+  }
+  else if (!attrs && !c->withdraw_bucket)
+    extra += mb_allocated_size(BGP_WITHDRAW_BUCKET_SIZE);
+
+  if (!HASH_FIND(c->prefix_hash, PXH, addr, 0, bgp_prefix_key(addr, 0)))
+  {
+    extra += mb_allocated_size(sizeof(struct bgp_prefix) + addr->length);
+    uint slots = HASH_SIZE(c->prefix_hash);
+    if ((c->prefix_hash.count == 2 * slots) && (c->prefix_hash.order < 24))
+      extra += bgp_hash_bytes(4 * slots);
+  }
+
+  if (!bgp_pace_room(c, extra))
+    return -1;
+
+  if (rt && !attrs)
+    log(L_ERR "%s: Invalid route %N withdrawn", p->p.name, addr);
+
+  if (attrs && !bucket)
+    bucket = bgp_new_bucket(c, attrs, hash, size);
+  if (!attrs)
+    bucket = bgp_get_withdraw_bucket(c);
+
+  struct bgp_prefix *px = bgp_get_prefix(c, addr, 0);
+  add_tail(&bucket->prefixes, &px->buck_node);
+  return !!attrs;
 }
 
 void

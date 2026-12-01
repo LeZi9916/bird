@@ -532,6 +532,8 @@ struct channel {
   const struct filter *in_filter;	/* Input filter */
   const struct filter *out_filter;	/* Output filter */
   struct bmap export_map;		/* Keeps track which routes passed export filter */
+  void (*defer_export)(struct channel *, const net_addr *, int present);
+  int (*exported)(struct channel *, const struct rte *);
   struct channel_limit rx_limit;	/* Receive limit (for in_keep_filtered) */
   struct channel_limit in_limit;	/* Input limit */
   struct channel_limit out_limit;	/* Output limit */
@@ -553,6 +555,7 @@ struct channel {
   u8 channel_state;
   u8 export_state;			/* Route export state (ES_*, see below) */
   u8 feed_active;
+  u8 feed_paused;
   u8 flush_active;
   u8 refeeding;				/* We are refeeding (valid only if export_state == ES_FEEDING) */
   u8 reloadable;			/* Hook reload_routes() is allowed on the channel */

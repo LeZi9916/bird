@@ -179,6 +179,7 @@ struct bgp_channel_config {
   u8 mandatory;				/* Channel is mandatory in capability negotiation */
   u8 gw_mode;				/* How we compute route gateway from next_hop attr, see GW_* */
   u8 secondary;				/* Accept also non-best routes (i.e. RA_ACCEPTED) */
+  u8 export_pacing;			/* Pace this channel's export feed and updates */
   u8 validate;				/* Validate Flowspec per RFC 8955 (6) */
   u8 gr_able;				/* Allow full graceful restart for the channel */
   u8 llgr_able;				/* Allow full long-lived GR for the channel */
@@ -444,6 +445,7 @@ struct bgp_channel {
   /* Rest are zeroed when down */
   pool *pool;
   HASH(struct bgp_bucket) bucket_hash;	/* Hash table of route buckets */
+  struct bgp_pace *pace;
   struct bgp_bucket *withdraw_bucket;	/* Withdrawn routes */
   list bucket_queue;			/* Queue of buckets to send (struct bgp_bucket) */
 
@@ -483,6 +485,7 @@ struct bgp_bucket {
   struct bgp_bucket *next;		/* Node in bucket hash table */
   list prefixes;			/* Prefixes in this bucket (struct bgp_prefix) */
   u32 hash;				/* Hash over extended attributes */
+  uint allocation;			/* Size of the allocated memory block */
   ea_list eattrs[0];			/* Per-bucket extended attributes */
 };
 
@@ -567,6 +570,10 @@ struct bgp_parse_state {
 #define BGP_HDR_MARKER_LENGTH	16
 #define BGP_MAX_MESSAGE_LENGTH	4096
 #define BGP_MAX_EXT_MSG_LENGTH	65535
+#define BGP_PACE_HIGH		(1024 * 1024)
+#define BGP_PACE_LOW		(BGP_PACE_HIGH / 2)
+#define BGP_PACE_GLOBAL_HIGH	(4 * BGP_PACE_HIGH)
+#define BGP_PACE_GLOBAL_LOW	(BGP_PACE_GLOBAL_HIGH / 2)
 #define BGP_RX_BUFFER_SIZE	4096
 #define BGP_TX_BUFFER_SIZE	4096
 #define BGP_RX_BUFFER_EXT_SIZE	65535
@@ -711,6 +718,16 @@ void bgp_withdraw_bucket(struct bgp_channel *c, struct bgp_bucket *b);
 void bgp_init_prefix_table(struct bgp_channel *c);
 void bgp_free_prefix_table(struct bgp_channel *c);
 void bgp_free_prefix(struct bgp_channel *c, struct bgp_prefix *bp);
+void bgp_pace_start(struct bgp_channel *c);
+void bgp_pace_reset(struct bgp_channel *c);
+void bgp_pace_stop(struct bgp_channel *c);
+void bgp_pace_show(struct bgp_channel *c);
+void bgp_pace_charge(struct bgp_channel *c, int delta);
+int bgp_pace_room(struct bgp_channel *c, uint extra);
+int bgp_pace_update(struct bgp_channel *c, const net_addr *addr, rte *rt, bool announced);
+void bgp_pace_fill(struct bgp_channel *c);
+int bgp_pace_pending(struct bgp_channel *c);
+int bgp_pace_retry(struct bgp_channel *c);
 
 int bgp_rte_better(struct rte *, struct rte *);
 int bgp_rte_mergable(rte *pri, rte *sec);

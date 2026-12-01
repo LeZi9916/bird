@@ -836,6 +836,14 @@ export_filter(struct channel *c, rte *rt0, rte **rt_free, int silent)
   return export_filter_(c, rt0, rt_free, rte_update_pool, silent);
 }
 
+rte *
+rt_export_paced(struct channel *c, const net_addr *addr, rte **rt_free, linpool *pool)
+{
+  net *n = net_find(c->table, addr);
+  *rt_free = NULL;
+  return n && rte_is_valid(n->routes) ? export_filter_(c, n->routes, rt_free, pool, 0) : NULL;
+}
+
 static void
 do_rt_notify(struct channel *c, net *net, rte *new, rte *old, int refeed)
 {
@@ -904,6 +912,12 @@ rt_notify_basic(struct channel *c, net *net, rte *new, rte *old, int refeed)
     c->stats.exp_updates_received++;
   else
     c->stats.exp_withdraws_received++;
+
+  if (c->defer_export)
+  {
+    c->defer_export(c, net->n.addr, !!new);
+    return;
+  }
 
   if (new)
     new = export_filter(c, new, &new_free, 0);

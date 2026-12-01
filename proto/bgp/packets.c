@@ -3115,6 +3115,9 @@ bgp_create_update(struct bgp_channel *c, byte *buf)
   byte *end = buf + (bgp_max_packet_length(p->conn) - BGP_HEADER_LENGTH);
   byte *res = NULL;
 
+  if (bgp_pace_pending(c))
+    bgp_pace_fill(c);
+
 again: ;
 
   struct lp_state tmpp;
@@ -3627,7 +3630,10 @@ bgp_fire_tx(struct bgp_conn *conn)
   byte *buf, *pkt, *end;
   uint s;
 
-  if (!conn->sk)
+  /* Queue accounting can post a TX event while we are assembling an UPDATE.
+   * If that UPDATE only made a partial write, wait for the socket callback
+   * before reusing its buffer. */
+  if (!conn->sk || !sk_tx_buffer_empty(conn->sk))
     return 0;
 
   buf = conn->sk->tbuf;
@@ -3690,6 +3696,15 @@ bgp_fire_tx(struct bgp_conn *conn)
       /* No update to send, perhaps we need to send End-of-RIB or EoRR */
       c->packets_to_send = 0;
       conn->channels_to_send &= ~(1 << c->index);
+
+      if (bgp_pace_pending(c))
+      {
+	/* A bounded batch may have produced no packets. Defer the next batch
+	 * to the event loop, or wait for the other queues to release space. */
+	if (bgp_pace_retry(c))
+	  return 0;
+	continue;
+      }
 
       if (c->feed_state == BFS_LOADED)
       {

@@ -263,7 +263,7 @@ channel_feed_loop(void *ptr)
 {
   struct channel *c = ptr;
 
-  if (c->export_state != ES_FEEDING)
+  if ((c->export_state != ES_FEEDING) || c->feed_paused)
     return;
 
   /* Start feeding */
@@ -278,7 +278,8 @@ channel_feed_loop(void *ptr)
   // DBG("Feeding protocol %s continued\n", p->name);
   if (!rt_feed_channel(c))
   {
-    ev_schedule_work(c->feed_event);
+    if (!c->feed_paused)
+      ev_schedule_work(c->feed_event);
     return;
   }
 
@@ -469,6 +470,7 @@ channel_stop_export(struct channel *c)
     rt_feed_channel_abort(c);
 
   c->export_state = ES_DOWN;
+  c->feed_paused = 0;
   c->stats.exp_routes = 0;
   bmap_reset(&c->export_map, 1024);
 }

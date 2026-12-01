@@ -1478,6 +1478,8 @@ bgp_handle_graceful_restart(struct bgp_proto *p)
     }
 
     /* Reset bucket and prefix tables */
+    if (c->pace)
+      bgp_pace_reset(c);
     bgp_free_bucket_table(c);
     bgp_free_prefix_table(c);
     bgp_init_bucket_table(c);
@@ -2666,6 +2668,8 @@ bgp_channel_start(struct channel *C)
   }
 
   c->pool = p->p.pool; // XXXX
+  if (c->cf->export_pacing)
+    bgp_pace_start(c);
   bgp_init_bucket_table(c);
   bgp_init_prefix_table(c);
 
@@ -2735,6 +2739,9 @@ static void
 bgp_channel_shutdown(struct channel *C)
 {
   struct bgp_channel *c = (void *) C;
+
+  if (c->pace)
+    bgp_pace_stop(c);
 
   c->next_hop_addr = IPA_NONE;
   c->link_addr = IPA_NONE;
@@ -3080,6 +3087,11 @@ bgp_postconfig(struct proto_config *CF)
     if (cc->secondary && !cc->c.table->sorted)
       cf_error("BGP with secondary option requires sorted table");
 
+    if (cc->export_pacing &&
+	(!net_val_match(cc->c.net_type, NB_IP) || (BGP_SAFI(cc->afi) != BGP_SAFI_UNICAST) ||
+	 cc->secondary || (cc->add_path & BGP_ADD_PATH_TX) || cc->export_table || cc->c.out_limit.action))
+      cf_error("BGP export pacing requires unicast without secondary, ADD-PATH TX, export table, or export limit");
+
     if (cc->require_ext_next_hop && !cc->ext_next_hop)
       cf_warn("Extended next hop required but not enabled");
 
@@ -3237,6 +3249,7 @@ bgp_channel_reconfigure(struct channel *C, struct channel_config *CC, int *impor
       (new->llgr_time != old->llgr_time) ||
       (new->ext_next_hop != old->ext_next_hop) ||
       (new->add_path != old->add_path) ||
+      (new->export_pacing != old->export_pacing) ||
       (new->import_table != old->import_table) ||
       (new->export_table != old->export_table) ||
       (TABLE(new, igp_table_ip4) != TABLE(old, igp_table_ip4)) ||
@@ -3654,6 +3667,11 @@ bgp_show_proto_info(struct proto *P)
 	    tm_remains(p->conn->keepalive_timer), p->conn->keepalive_time);
     cli_msg(-1006, "    Send hold timer:  %t/%u",
 	    tm_remains(p->conn->send_hold_timer), p->conn->send_hold_time);
+
+    struct bgp_channel *c;
+    BGP_WALK_CHANNELS(p, c)
+      if (c->pace)
+	bgp_pace_show(c);
 
     if (!EMPTY_LIST(p->ao.keys))
     {
