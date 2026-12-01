@@ -56,6 +56,10 @@
 #include "lib/resource.h"
 #include "lib/string.h"
 
+#ifdef CONFIG_BGP
+#include "proto/bgp/bgp.h"
+#endif
+
 #include <stddef.h>
 
 const adata null_adata;		/* adata of length 0 */
@@ -794,9 +798,14 @@ ea_list_copy(ea_list *o)
   n = mb_alloc(rta_pool, elen);
   memcpy(n, o, adpos);
   n->flags |= EALF_CACHED;
+  n->bgp_community_flags = 0;
   for(i=0; i<o->count; i++)
     {
       eattr *a = &n->attrs[i];
+#ifdef CONFIG_BGP
+      if ((a->id == EA_CODE(PROTOCOL_BGP, BA_COMMUNITY)) && (a->type == EAF_TYPE_INT_SET))
+	n->bgp_community_flags = bgp_community_flags(a->u.ptr);
+#endif
       if (!(a->type & EAF_EMBEDDED))
 	{
 	  uint size_u = sizeof(struct adata) + a->u.ptr->length;

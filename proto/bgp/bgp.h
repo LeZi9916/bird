@@ -912,6 +912,15 @@ byte *bgp_create_end_mark_(struct bgp_channel *c, byte *buf);
 #define BGP_COMM_LLGR_STALE		0xffff0006	/* Route is stale according to LLGR */
 #define BGP_COMM_NO_LLGR		0xffff0007	/* Do not treat the route according to LLGR */
 
+enum bgp_community_flag {
+  BCF_NO_ADVERTISE = 1,
+  BCF_NO_EXPORT_SUBCONFED = 2,
+  BCF_NO_EXPORT = 4,
+  BCF_LLGR_STALE = 8,
+};
+
+uint bgp_community_flags(const adata *ad);
+
 /* Origins */
 
 #define ORIGIN_IGP		0

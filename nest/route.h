@@ -589,7 +589,7 @@ static inline int adata_same(const struct adata *a, const struct adata *b)
 typedef struct ea_list {
   struct ea_list *next;			/* In case we have an override list */
   byte flags;				/* Flags: EALF_... */
-  byte rfu;
+  byte bgp_community_flags;	/* Well-known communities in a cached list */
   word count;				/* Number of attributes */
   eattr attrs[0];			/* Attribute definitions themselves */
 } ea_list;

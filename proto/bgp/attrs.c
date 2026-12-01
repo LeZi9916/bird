@@ -1895,6 +1895,33 @@ bgp_rt_notify_nbr(struct bgp_proto *p, net *n, rte *new, rte *old)
     return bgp_remove_nbr(p, nbr);
 }
 
+uint
+bgp_community_flags(const adata *ad)
+{
+  uint flags = 0;
+  if (!ad)
+    return 0;
+
+  const u32 *values = int_set_get_data(ad);
+  for (int i = 0; i < int_set_get_size(ad); i++)
+    switch (values[i])
+    {
+    case BGP_COMM_NO_ADVERTISE:
+      flags |= BCF_NO_ADVERTISE;
+      break;
+    case BGP_COMM_NO_EXPORT_SUBCONFED:
+      flags |= BCF_NO_EXPORT_SUBCONFED;
+      break;
+    case BGP_COMM_NO_EXPORT:
+      flags |= BCF_NO_EXPORT;
+      break;
+    case BGP_COMM_LLGR_STALE:
+      flags |= BCF_LLGR_STALE;
+      break;
+    }
+  return flags;
+}
+
 int
 bgp_preexport(struct channel *C, rte *e)
 {
@@ -1938,33 +1965,40 @@ bgp_preexport(struct channel *C, rte *e)
   }
 
   /* Handle well-known communities, RFC 1997 */
-  struct eattr *a;
-  if (p->cf->interpret_communities &&
-      (a = bgp_find_attr(e->attrs->eattrs, BA_COMMUNITY)))
+  if (p->cf->interpret_communities)
   {
-    const struct adata *d = a->u.ptr;
+    ea_list *ea = e->attrs->eattrs;
+    uint flags = 0;
+    if (ea && rta_is_cached(e->attrs) && (ea->flags & EALF_CACHED))
+      flags = ea->bgp_community_flags;
+    else
+    {
+      eattr *a = bgp_find_attr(ea, BA_COMMUNITY);
+      if (a)
+	flags = bgp_community_flags(a->u.ptr);
+    }
 
     /* Do not export anywhere */
-    if (int_set_contains(d, BGP_COMM_NO_ADVERTISE))
+    if (flags & BCF_NO_ADVERTISE)
       return -1;
 
     /* Do not export outside of AS (or member-AS) */
-    if (!p->is_internal && int_set_contains(d, BGP_COMM_NO_EXPORT_SUBCONFED))
+    if (!p->is_internal && (flags & BCF_NO_EXPORT_SUBCONFED))
       return -1;
 
     /* Do not export outside of AS (or confederation) */
-    if (!p->is_interior && int_set_contains(d, BGP_COMM_NO_EXPORT))
+    if (!p->is_interior && (flags & BCF_NO_EXPORT))
       return -1;
 
     /* Do not export LLGR_STALE routes to LLGR-ignorant peers */
-    if (!p->conn->remote_caps->llgr_aware && int_set_contains(d, BGP_COMM_LLGR_STALE))
+    if ((flags & BCF_LLGR_STALE) && !p->conn->remote_caps->llgr_aware)
       return -1;
   }
 
   /* Do not export routes marked with OTC to upstream, RFC 9234 */
   if (bgp_channel_is_role_applicable(c))
   {
-    a = bgp_find_attr(e->attrs->eattrs, BA_ONLY_TO_CUSTOMER);
+    eattr *a = bgp_find_attr(e->attrs->eattrs, BA_ONLY_TO_CUSTOMER);
     if (a && (p->cf->local_role==BGP_ROLE_CUSTOMER ||
 	      p->cf->local_role==BGP_ROLE_PEER ||
 	      p->cf->local_role==BGP_ROLE_RS_CLIENT))
