@@ -52,6 +52,20 @@
 #define RTA_ENCAP  22
 #endif
 
+#ifndef RTA_NH_ID
+#define RTA_NH_ID  30
+#endif
+
+#ifndef RTM_NEWNEXTHOP
+#define RTM_NEWNEXTHOP	104
+#define RTM_DELNEXTHOP	105
+#define RTM_GETNEXTHOP	106
+#endif
+
+#ifndef RTNLGRP_NEXTHOP
+#define RTNLGRP_NEXTHOP	32
+#endif
+
 #ifndef NETLINK_GET_STRICT_CHK
 #define NETLINK_GET_STRICT_CHK 12
 #endif

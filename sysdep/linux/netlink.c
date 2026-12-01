@@ -30,6 +30,7 @@
 #include "proto/bridge/bridge.h"
 
 #include CONFIG_INCLUDE_NLSYS_H
+#include "sysdep/linux/netlink-nh.h"
 
 #define krt_ipv4(p) ((p)->af == AF_INET)
 
@@ -43,6 +44,7 @@ struct nl_parse_state
 
   u32 rta_flow;
   u32 bridge_id;
+  struct nl_nh_db *nh_readback;
 };
 
 /*
@@ -501,7 +503,7 @@ static struct nl_want_attrs ifa_attr_want6[BIRD_IFA_MAX] = {
 };
 
 
-#define BIRD_RTA_MAX  (RTA_ENCAP+1)
+#define BIRD_RTA_MAX  (RTA_NH_ID+1)
 
 static struct nl_want_attrs nexthop_attr_want4[BIRD_RTA_MAX] = {
   [RTA_GATEWAY]	  = { 1, 1, sizeof(ip4_addr) },
@@ -560,6 +562,7 @@ static struct nl_want_attrs rtm_attr_want6[BIRD_RTA_MAX] = {
   [RTA_VIA]	  = { 1, 0, 0 },
   [RTA_ENCAP_TYPE]= { 1, 1, sizeof(u16) },
   [RTA_ENCAP]	  = { 1, 0, 0 },
+  [RTA_NH_ID]	  = { 1, 1, sizeof(u32) },
 };
 
 #ifdef HAVE_MPLS_KERNEL
@@ -1536,7 +1539,7 @@ nh_bufsize(struct nexthop *nh)
 }
 
 static int
-nl_send_route(struct krt_proto *p, rte *e, int op)
+nl_send_route(struct krt_proto *p, rte *e, int op, u32 nhid)
 {
   eattr *ea;
   net *net = e->net;
@@ -1661,7 +1664,9 @@ nl_send_route(struct krt_proto *p, rte *e, int op)
     case RTD_UNICAST:
       r->r.rtm_type = RTN_UNICAST;
       struct nexthop *nh = &(a->nh);
-      if (nh->next)
+      if (nhid)
+	nl_add_attr_u32(&r->h, rsize, RTA_NH_ID, nhid);
+      else if (nh->next)
 	nl_add_multipath(&r->h, rsize, nh, p->af, eattrs);
       else
       {
@@ -1738,18 +1743,26 @@ void
 krt_replace_rte(struct krt_proto *p, net *n UNUSED, rte *new, rte *old)
 {
   int err = 0;
+  u32 nhid = 0;
+
+  if (new && !krt_nh_select(p, new, &nhid))
+  {
+    bmap_clear(&p->sync_map, new->id);
+    krt_nh_route_result(p, -1, 0, 1);
+    return;
+  }
 
   if (old && new && nl_allow_replace(p, new, old))
   {
-    err = nl_send_route(p, new, NL_OP_REPLACE);
+    err = nl_send_route(p, new, NL_OP_REPLACE, nhid);
   }
   else
   {
     if (old)
-      nl_send_route(p, old, NL_OP_DELETE);
+      err = nl_send_route(p, old, NL_OP_DELETE, 0);
 
-    if (new)
-      err = nl_send_route(p, new, NL_OP_ADD);
+    if (new && (!p->sys.nh || !err))
+      err = nl_send_route(p, new, NL_OP_ADD, nhid);
   }
 
   if (new)
@@ -1759,6 +1772,8 @@ krt_replace_rte(struct krt_proto *p, net *n UNUSED, rte *new, rte *old)
     else
       bmap_set(&p->sync_map, new->id);
   }
+
+  krt_nh_route_result(p, err, nhid, !!old);
 }
 
 
@@ -1778,6 +1793,9 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
   u32 table_id;
   u32 priority = 0;
   u32 def_scope = RT_SCOPE_UNIVERSE;
+  u32 nhid = 0;
+  ip_addr nh_gateway = IPA_NONE;
+  byte nh_flags = 0;
   int krt_src;
 
   if (!(i = nl_checkin(h, sizeof(*i))))
@@ -1888,6 +1906,18 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
       krt_src = KRT_SRC_ALIEN;
     }
 
+  if (a[RTA_NH_ID] && i->rtm_type == RTN_UNICAST)
+  {
+    nhid = rta_get_u32(a[RTA_NH_ID]);
+    if (!a[RTA_MULTIPATH] && (!a[RTA_OIF] || (krt_src == KRT_SRC_BIRD)) &&
+	!nl_nh_read(&s->nh_readback, nhid, &nh_gateway, &oif, &nh_flags) && !a[RTA_OIF])
+    {
+      if (s->scan && krt_src == KRT_SRC_BIRD)
+	p->scan_incomplete = 1;
+      SKIP("unresolved nexthop object %u", nhid);
+    }
+  }
+
   net_addr *n = &dst;
   if (p->p.net_type == NET_IP6_SADR)
   {
@@ -1926,6 +1956,9 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
   else
     s->rta_flow = 0;
 
+  if (nhid && krt_src == KRT_SRC_BIRD)
+    ea_set_attr_u32(&ra->eattrs, s->pool, EA_KRT_NH_ID, 0, EAF_TYPE_INT, nhid);
+
   switch (i->rtm_type)
     {
     case RTN_UNICAST:
@@ -1954,11 +1987,15 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
       if (a[RTA_GATEWAY])
 	ra->nh.gw = rta_get_ipa(a[RTA_GATEWAY]);
 
+      if (ipa_nonzero(nh_gateway))
+	ra->nh.gw = nh_gateway;
+
       if (a[RTA_VIA])
 	ra->nh.gw = rta_get_via(a[RTA_VIA]);
 
       if (i->rtm_flags & RTNH_F_ONLINK)
 	ra->nh.flags |= RNF_ONLINK;
+      ra->nh.flags |= nh_flags;
 
       if (ipa_nonzero(ra->nh.gw))
 	{
@@ -2160,6 +2197,7 @@ krt_do_scan(struct krt_proto *p)
     else
       log(L_DEBUG "nl_scan_fire: Unknown packet received (type=%d)", h->nlmsg_type);
   }
+  nl_nh_read_free(s.nh_readback);
 }
 
 
@@ -2610,6 +2648,7 @@ static sock *nl_async_sk;		/* BIRD socket for asynchronous notifications */
 static byte *nl_async_rx_buffer;	/* Receive buffer */
 static uint nl_async_bufsize;		/* Kernel rx buffer size for the netlink socket */
 static struct config *nl_last_config;	/* For tracking changes to nl_async_bufsize */
+static bool nl_nh_subscribed;
 
 static void
 nl_async_msg(struct nlmsghdr *h)
@@ -2622,6 +2661,13 @@ nl_async_msg(struct nlmsghdr *h)
 
   switch (h->nlmsg_type)
     {
+    case RTM_NEWNEXTHOP:
+    case RTM_DELNEXTHOP:
+      HASH_WALK(nl_table_map, sys.hash_next, p)
+	krt_nh_notification(p, h);
+      HASH_WALK_END;
+      break;
+
     case RTM_NEWROUTE:
     case RTM_DELROUTE:
       DBG("KRT: Received async route notification (%d)\n", h->nlmsg_type);
@@ -2651,6 +2697,7 @@ nl_async_msg(struct nlmsghdr *h)
     default:
       DBG("KRT: Received unknown async notification (%d)\n", h->nlmsg_type);
     }
+  nl_nh_read_free(s.nh_readback);
 }
 
 static int
@@ -2679,6 +2726,9 @@ nl_async_hook(sock *sk, uint size UNUSED)
 	   *  scan in near future.
 	   */
 	  log(L_WARN "Kernel dropped some netlink messages, will resync on next scan.");
+	  HASH_WALK(nl_table_map, sys.hash_next, p)
+	    krt_nh_lost(p);
+	  HASH_WALK_END;
 	  return 1;	/* More data are likely to be ready */
 	}
       else if (errno != EWOULDBLOCK)
@@ -2695,6 +2745,9 @@ nl_async_hook(sock *sk, uint size UNUSED)
   if (m.msg_flags & MSG_TRUNC)
     {
       log(L_WARN "Netlink got truncated asynchronous message");
+      HASH_WALK(nl_table_map, sys.hash_next, p)
+	krt_nh_lost(p);
+      HASH_WALK_END;
       return 1;
     }
   while (NLMSG_OK(h, len))
@@ -2798,6 +2851,19 @@ krt_sys_io_init(void)
 #endif
 }
 
+static void
+nl_subscribe_nexthops(void)
+{
+  if (nl_nh_subscribed || !nl_async_sk)
+    return;
+
+  int group = RTNLGRP_NEXTHOP;
+  nl_nh_subscribed = setsockopt(nl_async_sk->fd, SOL_NETLINK, NETLINK_ADD_MEMBERSHIP,
+			       &group, sizeof(group)) == 0;
+  if (!nl_nh_subscribed)
+    log(L_WARN "KRT: Cannot subscribe to nexthop notifications: %m");
+}
+
 int
 krt_sys_start(struct krt_proto *p)
 {
@@ -2810,10 +2876,14 @@ krt_sys_start(struct krt_proto *p)
       return 0;
     }
 
-  HASH_INSERT2(nl_table_map, RTH, krt_pool, p);
-
   nl_open();
+  if (!krt_nh_start(p, KRT_CF))
+    return 0;
+
+  HASH_INSERT2(nl_table_map, RTH, krt_pool, p);
   nl_open_async();
+  if (p->sys.nh)
+    nl_subscribe_nexthops();
   nl_update_async_bufsize();
 
   return 1;
@@ -2822,17 +2892,50 @@ krt_sys_start(struct krt_proto *p)
 void
 krt_sys_shutdown(struct krt_proto *p)
 {
+  krt_nh_stop(p);
   nl_update_async_bufsize();
 
   HASH_REMOVE2(nl_table_map, RTH, krt_pool, p);
 }
 
 int
-krt_sys_reconfigure(struct krt_proto *p UNUSED, struct krt_config *n, struct krt_config *o)
+krt_sys_reconfigure(struct krt_proto *p, struct krt_config *n, struct krt_config *o)
 {
   nl_update_async_bufsize();
 
-  return (n->sys.table_id == o->sys.table_id) && (n->sys.metric == o->sys.metric);
+  if ((n->sys.table_id != o->sys.table_id) || (n->sys.metric != o->sys.metric) ||
+      !krt_nh_reconfigure(p, n))
+    return 0;
+
+  if (p->sys.nh)
+    nl_subscribe_nexthops();
+  return 1;
+}
+
+void
+krt_sys_postconfig(struct krt_config *cf)
+{
+  if (!cf->sys.nh_first)
+    return;
+
+  if ((cf->c.net_type != NET_IP6) || !cf->sys.metric)
+    cf_error("Nexthop objects require an ordinary IPv6 channel and a fixed nonzero kernel metric");
+
+  struct proto_config *pc;
+  WALK_LIST(pc, new_config->protos)
+    if ((pc != &cf->c) && (pc->protocol == &proto_unix_kernel))
+    {
+      const struct krt_config *other = (const void *) pc;
+      if (other->sys.nh_first && (cf->sys.nh_first <= other->sys.nh_last) &&
+	  (other->sys.nh_first <= cf->sys.nh_last))
+	cf_error("Nexthop object ID range overlaps kernel protocol %s", pc->name);
+    }
+
+  int err = krt_nh_check_config(cf);
+  if (err == -EADDRINUSE)
+    cf_error("Nexthop objects require an exclusive kernel metric in the target table");
+  if (err)
+    cf_error("Nexthop objects unavailable: %s", strerror(-err));
 }
 
 void
@@ -2847,6 +2950,8 @@ krt_sys_copy_config(struct krt_config *d, struct krt_config *s)
 {
   d->sys.table_id = s->sys.table_id;
   d->sys.metric = s->sys.metric;
+  d->sys.nh_first = s->sys.nh_first;
+  d->sys.nh_last = s->sys.nh_last;
 }
 
 static const char *krt_metrics_names[KRT_METRICS_MAX] = {

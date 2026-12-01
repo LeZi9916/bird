@@ -10,7 +10,7 @@ CF_HDR
 
 CF_DECLS
 
-CF_KEYWORDS(KERNEL, TABLE, METRIC, NETLINK, RX, BUFFER,
+CF_KEYWORDS(KERNEL, TABLE, METRIC, NETLINK, RX, BUFFER, NEXTHOP, OBJECTS, RANGE,
 	    KRT_PREFSRC, KRT_REALM, KRT_SCOPE, KRT_MTU, KRT_WINDOW,
 	    KRT_RTT, KRT_RTTVAR, KRT_SSTHRESH, KRT_CWND, KRT_ADVMSS, KRT_REORDERING,
 	    KRT_HOPLIMIT, KRT_INITCWND, KRT_RTO_MIN, KRT_INITRWND, KRT_QUICKACK,
@@ -34,6 +34,14 @@ kern_sys_item:
    KERNEL TABLE expr { THIS_KRT->sys.table_id = $3; }
  | METRIC expr { THIS_KRT->sys.metric = $2; }
  | NETLINK RX BUFFER expr { THIS_KRT->sys.netlink_rx_buffer = $4; }
+ | NEXTHOP OBJECTS OFF { THIS_KRT->sys.nh_first = THIS_KRT->sys.nh_last = 0; }
+ | NEXTHOP OBJECTS RANGE expr DDOT expr {
+     u32 first = $4, last = $6;
+     if (!first || first > last)
+       cf_error("Invalid nexthop object ID range");
+     THIS_KRT->sys.nh_first = first;
+     THIS_KRT->sys.nh_last = last;
+   }
  ;
 
 dynamic_attr: KRT_PREFSRC	{ $$ = f_new_dynamic_attr(EAF_TYPE_IP_ADDRESS, T_IP, EA_KRT_PREFSRC); } ;

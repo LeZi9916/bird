@@ -682,7 +682,11 @@ krt_got_route(struct krt_proto *p, rte *e, s8 src)
   bmap_set(&p->seen_map, new->id);
 
   /* TODO: There also may be changes in route eattrs, we ignore that for now. */
-  if (!bmap_test(&p->sync_map, new->id) || !krt_same_dest(e, new))
+  if (!bmap_test(&p->sync_map, new->id) || !krt_same_dest(e, new)
+#ifdef KRT_NEXTHOP_OBJECTS
+      || krt_nh_needs_sync(p, e, new)
+#endif
+     )
     goto update;
 
   goto seen;
@@ -721,12 +725,19 @@ done:
 static void
 krt_init_scan(struct krt_proto *p)
 {
+  p->scan_incomplete = 0;
   bmap_reset(&p->seen_map, 1024);
 }
 
 static void
 krt_prune(struct krt_proto *p)
 {
+  if (p->scan_incomplete)
+  {
+    krt_request_scan(p);
+    return;
+  }
+
   struct rtable *t = p->p.main_channel->table;
 
   KRT_TRACE(p, D_EVENTS, "Pruning table %s", t->name);
@@ -909,6 +920,14 @@ krt_scan_timer_kick(struct krt_proto *p)
     tm_start(p->scan_timer, 0);
 }
 
+void
+krt_request_scan(struct krt_proto *p)
+{
+  timer *t = krt_scan_all_tables ? krt_scan_all_timer : p->scan_timer;
+  if (t && (!tm_active(t) || (tm_remains(t) > 2 S)))
+    tm_start(t, 2 S);
+}
+
 /**
  * krt_assume_onlink - check if routes on interface are considered onlink
  * @iface: The interface of the next hop
@@ -989,7 +1008,11 @@ krt_if_notify(struct proto *P, uint flags, struct iface *iface UNUSED)
    * that. To be sure, we just schedule a scan to ensure synchronization.
    */
 
-  if ((flags & IF_CHANGE_DOWN) && KRT_CF->learn)
+  if ((flags & IF_CHANGE_DOWN) && (KRT_CF->learn
+#ifdef KRT_NEXTHOP_OBJECTS
+				   || p->sys.nh
+#endif
+				  ))
     krt_scan_timer_kick(p);
 }
 
@@ -1118,6 +1141,9 @@ krt_shutdown(struct proto *P)
 {
   struct krt_proto *p = (struct krt_proto *) P;
 
+  if (p->p.proto_state == PS_START)
+    return PS_DOWN;
+
   krt_scan_timer_stop(p);
 
   /* FIXME we should flush routes even when persist during reconfiguration */
@@ -1126,9 +1152,6 @@ krt_shutdown(struct proto *P)
 
   p->ready = 0;
   p->initialized = 0;
-
-  if (p->p.proto_state == PS_START)
-    return PS_DOWN;
 
   krt_sys_shutdown(p);
   rem_node(&p->krt_node);
@@ -1225,6 +1248,9 @@ struct protocol proto_unix_kernel = {
   .reconfigure =	krt_reconfigure,
   .copy_config =	krt_copy_config,
   .get_attr =		krt_get_attr,
+#ifdef KRT_NEXTHOP_OBJECTS
+  .show_proto_info =	krt_nh_show,
+#endif
 #ifdef KRT_ALLOW_LEARN
   .dump =		krt_dump,
 #endif

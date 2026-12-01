@@ -33,10 +33,12 @@ static inline struct ifa * kif_get_primary_ip(struct iface *i UNUSED) { return N
 /* Kernel routes */
 
 #define KRT_ALLOW_MERGE_PATHS	1
+#define KRT_NEXTHOP_OBJECTS	1
 
 #define EA_KRT_PREFSRC		EA_CODE(PROTOCOL_KERNEL, 0x10)
 #define EA_KRT_REALM		EA_CODE(PROTOCOL_KERNEL, 0x11)
 #define EA_KRT_SCOPE		EA_CODE(PROTOCOL_KERNEL, 0x12)
+#define EA_KRT_NH_ID		EA_CODE(PROTOCOL_KERNEL, 0x13) /* Scan-only */
 
 
 #define KRT_METRICS_MAX		0x12	/* RTAX_FASTOPEN_NO_COOKIE+1 */
@@ -72,16 +74,19 @@ struct krt_params {
   u32 table_id;				/* Kernel table ID we sync with */
   u32 metric;				/* Kernel metric used for all routes */
   uint netlink_rx_buffer;		/* Rx buffer size for the netlink socket */
+  u32 nh_first, nh_last;		/* Reserved nexthop ID range; 0 means disabled */
 };
 
 struct krt_state {
   struct krt_proto *hash_next;
+  struct krt_nh_state *nh;
 };
 
 
 static inline void krt_sys_init(struct krt_proto *p UNUSED) { }
 static inline void krt_sys_preconfig(struct config *c UNUSED) { }
-static inline void krt_sys_postconfig(struct krt_config *x UNUSED) { }
+void krt_nh_show(struct proto *P);
+int krt_nh_needs_sync(struct krt_proto *p, struct rte *old, struct rte *new);
 
 
 #endif

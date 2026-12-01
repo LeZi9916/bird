@@ -4992,6 +4992,21 @@ channels.
 	or per-route metric can be set using <cf/krt_metric/ attribute. Default:
 	32.
 
+	<tag><label id="krt-nexthop-objects">nexthop objects off | range <m/first/ .. <m/last/</tag> (Linux)
+	Use shared kernel nexthop objects for IPv6 single-gateway unicast routes.
+	The range is exclusive to this instance within the network namespace
+	and must be disjoint from other configured ranges. The configured
+	nonzero <cf/metric/ must also be exclusive to the instance in its kernel
+	table. The kernel must support nexthop objects. Routes with multipath,
+	labels, or other destinations retain their regular representation.
+
+	<cf/show protocols all/ shows object occupancy and audit counters.
+	Switching to <cf/off/ with the existing kernel table and metric converts
+	routes to inline nexthops during reconciliation. Allow for that memory
+	increase before switching off, and finish the conversion before
+	downgrading to a version without nexthop object support.
+	Default: off.
+
 	<tag><label id="krt-graceful-restart">graceful restart <m/switch/</tag>
 	Participate in graceful restart recovery. If this option is enabled and
 	a graceful restart recovery is active, the Kernel protocol will defer
