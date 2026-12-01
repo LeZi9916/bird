@@ -3962,7 +3962,7 @@ allowed in dynamic BGP instances (those configured with <cf/neighbor range/).
 	for every allowed table type. Default: the same as the main table
 	the channel is connected to (if eligible).
 
-	<tag><label id="bgp-import-table">import table <m/switch/</tag>
+	<tag><label id="bgp-import-table">import table <m/switch/ | compact</tag>
 	A BGP import table contains all received routes from given BGP neighbor,
 	before application of import filters. It is also called <em/Adj-RIB-In/
 	in BGP terminology. BIRD BGP by default operates without import tables,
@@ -3971,6 +3971,13 @@ allowed in dynamic BGP instances (those configured with <cf/neighbor range/).
 	Enabling <cf/import table/ allows to store unprocessed routes, which can
 	be examined later by <cf/show route/, and can be used to reconfigure
 	import filters without full route refresh. Default: off.
+
+	The <cf/compact/ form uses a smaller pre-policy store for IPv4 and
+	IPv6 unicast, including received ADD-PATH routes. It shares prefix
+	identifiers with other compact import and paced export channels on
+	the same routing table. The route display, BMP and filter reload use
+	the same stored pre-policy routes. Changing the import-table mode
+	restarts the BGP protocol.
 
 	Note that currently the import table breaks routes with recursive
 	nexthops (e.g. ones from IBGP, see <ref id="bgp-gateway" name="gateway

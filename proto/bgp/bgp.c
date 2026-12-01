@@ -118,6 +118,7 @@
 #include <stdlib.h>
 
 #include "nest/bird.h"
+#include "nest/rt-compact.h"
 #include "nest/iface.h"
 #include "nest/protocol.h"
 #include "nest/route.h"
@@ -2674,7 +2675,7 @@ bgp_channel_start(struct channel *C)
   bgp_init_prefix_table(c);
 
   if (c->cf->import_table)
-    channel_setup_in_table(C);
+    channel_setup_in_table(C, c->cf->import_table == BGP_IMPORT_COMPACT);
 
   if (c->cf->export_table)
     channel_setup_out_table(C);
@@ -3086,6 +3087,10 @@ bgp_postconfig(struct proto_config *CF)
 
     if (cc->secondary && !cc->c.table->sorted)
       cf_error("BGP with secondary option requires sorted table");
+
+    if ((cc->import_table == BGP_IMPORT_COMPACT) &&
+	(cc->afi != BGP_AF_IPV4) && (cc->afi != BGP_AF_IPV6))
+      cf_error("Compact BGP import tables require IPv4 or IPv6 unicast");
 
     if (cc->export_pacing &&
 	(!net_val_match(cc->c.net_type, NB_IP) || (BGP_SAFI(cc->afi) != BGP_SAFI_UNICAST) ||
@@ -3670,8 +3675,14 @@ bgp_show_proto_info(struct proto *P)
 
     struct bgp_channel *c;
     BGP_WALK_CHANNELS(p, c)
+    {
+      if (c->c.in_table && c->c.in_table->compact)
+	cli_msg(-1006, "    Compact import table %s: %u paths, %lu bytes", c->c.name,
+		c->c.in_table->rt_count, (unsigned long) rt_compact_size(c->c.in_table));
+
       if (c->pace)
 	bgp_pace_show(c);
+    }
 
     if (!EMPTY_LIST(p->ao.keys))
     {

@@ -566,6 +566,7 @@ struct channel {
 
   struct rtable *in_table;		/* Internal table for received routes */
   struct event *reload_event;		/* Event responsible for reloading from in_table */
+  struct rt_compact_iter compact_reload, compact_feed;
   struct fib_iterator reload_fit;	/* FIB iterator in in_table used during reloading */
   struct rte *reload_next_rte;		/* Route iterator in in_table used during reloading */
   u8 reload_active;			/* Iterator reload_fit is linked */
@@ -652,7 +653,7 @@ void proto_setup_mpls_map(struct proto *p, uint rts, int hooks);
 void proto_shutdown_mpls_map(struct proto *p, int hooks);
 
 void channel_set_state(struct channel *c, uint state);
-void channel_setup_in_table(struct channel *c);
+void channel_setup_in_table(struct channel *c, bool compact);
 void channel_setup_out_table(struct channel *c);
 void channel_disable_export(struct channel *c);
 void channel_enable_export(struct channel *c);

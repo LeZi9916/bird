@@ -11,6 +11,7 @@
 
 #include "nest/bird.h"
 #include "nest/route.h"
+#include "nest/rt-compact.h"
 #include "nest/protocol.h"
 #include "nest/cli.h"
 #include "nest/iface.h"
@@ -100,7 +101,7 @@ rt_show_rte(struct cli *c, byte *ia, rte *e, struct rt_show_data *d, int primary
 }
 
 static void
-rt_show_net(struct cli *c, net *n, struct rt_show_data *d)
+rt_show_net(struct cli *c, net *n, struct rt_show_data *d, bool first, bool first_show)
 {
   rte *e, *ee;
   byte ia[NET_MAX_TEXT_LENGTH+16+1];
@@ -110,10 +111,9 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d)
    * It should be ensured to be not NULL by rt_show_prepare_tables() */
   ASSUME(!d->export_mode || ec);
 
-  int first = 1;
-  int first_show = 1;
   int last_label = 0;
   int pass = 0;
+  bool primary = first;
 
   for (e = n->routes; e; e = e->next)
     {
@@ -200,7 +200,7 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d)
 	else
 	  ia[0] = 0;
 
-	rt_show_rte(c, ia, e, d, (e->net->routes == ee));
+	rt_show_rte(c, ia, e, d, primary && (e->net->routes == ee));
 	first_show = 0;
 	last_label = label;
       }
@@ -221,6 +221,26 @@ rt_show_net(struct cli *c, net *n, struct rt_show_data *d)
 }
 
 static void
+rt_show_compact_route(struct cli *c, struct rt_show_data *d, u32 prefix, u32 id)
+{
+  bool first = (d->compact_prefix != prefix);
+  if (first)
+    d->compact_shown = 0;
+  else if (d->primary_only)
+    return;
+
+  struct rt_compact_view view;
+  rt_compact_view(d->tab->table, prefix, id, &view);
+  if ((d->addr_mode == RSD_ADDR_IN) && !net_in_netX(view.network.n.addr, d->addr))
+    return;
+
+  int shown = d->show_counter;
+  rt_show_net(c, &view.network, d, first, !d->compact_shown);
+  d->compact_shown |= (shown != d->show_counter);
+  d->compact_prefix = prefix;
+}
+
+static void
 rt_show_cleanup(struct cli *c)
 {
   struct rt_show_data *d = c->rover;
@@ -228,7 +248,12 @@ rt_show_cleanup(struct cli *c)
 
   /* Unlink the iterator */
   if (d->table_open && !d->trie_walk)
-    fit_get(&d->tab->table->fib, &d->fit);
+  {
+    if (d->tab->table->compact)
+      rt_compact_iter_stop(&d->compact_fit);
+    else
+      fit_get(&d->tab->table->fib, &d->fit);
+  }
 
   if (d->walk_lock)
     rt_unlock_trie(d->tab->table, d->walk_lock);
@@ -272,6 +297,11 @@ rt_show_cont(struct cli *c)
       d->walk_lock = rt_lock_trie(tab);
       trie_walk_init(d->walk_state, tab->trie, d->addr);
     }
+    else if (tab->compact)
+    {
+      d->compact_prefix = 0;
+      rt_compact_iter_start(tab, &d->compact_fit);
+    }
     else
       FIB_ITERATE_INIT(&d->fit, &tab->fib);
 
@@ -297,7 +327,7 @@ rt_show_cont(struct cli *c)
       if (!n)
 	continue;
 
-      rt_show_net(c, n, d);
+      rt_show_net(c, n, d, 1, 1);
 
       if (!--max)
 	return;
@@ -305,6 +335,17 @@ rt_show_cont(struct cli *c)
 
     rt_unlock_trie(tab, d->walk_lock);
     d->walk_lock = NULL;
+  }
+  else if (tab->compact)
+  {
+    u32 prefix, id;
+    while (rt_compact_next(tab, &d->compact_fit, &prefix, &id))
+    {
+      rt_show_compact_route(c, d, prefix, id);
+      if (!--max)
+	return;
+    }
+    rt_compact_iter_stop(&d->compact_fit);
   }
   else
   {
@@ -319,7 +360,7 @@ rt_show_cont(struct cli *c)
 	FIB_ITERATE_PUT(it);
 	return;
       }
-      rt_show_net(c, n, d);
+      rt_show_net(c, n, d, 1, 1);
 
     next:;
     }
@@ -482,13 +523,31 @@ rt_show(struct rt_show_data *d)
       d->tab = tab;
       d->kernel = rt_show_get_kernel(d);
 
+      if (tab->table->compact)
+      {
+	u32 prefix = (d->addr_mode == RSD_ADDR_FOR) ?
+	  rt_compact_route(tab->table, d->addr) : rt_compact_prefix(tab->table, d->addr);
+	if (prefix)
+	{
+	  struct rt_compact_iter it;
+	  u32 found, id;
+	  d->compact_prefix = 0;
+	  rt_compact_iter_start(tab->table, &it);
+	  it.prefix = prefix;
+	  while (rt_compact_next(tab->table, &it, &found, &id) && (found == prefix))
+	    rt_show_compact_route(this_cli, d, found, id);
+	  rt_compact_iter_stop(&it);
+	}
+	continue;
+      }
+
       if (d->addr_mode == RSD_ADDR_FOR)
 	n = net_route(tab->table, d->addr);
       else
 	n = net_find(tab->table, d->addr);
 
       if (n)
-	rt_show_net(this_cli, n, d);
+	rt_show_net(this_cli, n, d, 1, 1);
     }
 
     if (d->rt_counter)

@@ -51,7 +51,7 @@ t_prefix_lifetime(void)
   }
 
   bgp_pace_stop(&a);
-  bt_assert(table->bgp_pace && bgp_pace_pending(&b));
+  bt_assert(table->prefixes && bgp_pace_pending(&b));
 
   /* The live table is empty, so none of these prefixes should be sent. */
   while (bgp_pace_pending(&b))
@@ -59,7 +59,7 @@ t_prefix_lifetime(void)
   bt_assert(b.c.stats.exp_routes == 0);
 
   bgp_pace_stop(&b);
-  bt_assert(!table->bgp_pace);
+  bt_assert(!table->prefixes);
   rfree(p);
   bt_bird_cleanup();
   return 1;

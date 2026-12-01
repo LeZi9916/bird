@@ -9,6 +9,7 @@
 #undef LOCAL_DEBUG
 
 #include "nest/bird.h"
+#include "nest/rt-compact.h"
 #include "nest/protocol.h"
 #include "lib/resource.h"
 #include "lib/lists.h"
@@ -561,7 +562,7 @@ channel_reset_export(struct channel *c)
 
 /* Called by protocol to activate in_table */
 void
-channel_setup_in_table(struct channel *c)
+channel_setup_in_table(struct channel *c, bool compact)
 {
   struct rtable_config *cf = mb_allocz(c->proto->pool, sizeof(struct rtable_config));
 
@@ -570,6 +571,8 @@ channel_setup_in_table(struct channel *c)
   cf->internal = 1;
 
   c->in_table = cf->table = rt_setup(c->proto->pool, cf);
+  if (compact)
+    rt_compact_setup(c->in_table, c);
 
   c->reload_event = ev_new_init(c->proto->pool, channel_reload_loop, c);
 }
@@ -627,6 +630,9 @@ channel_do_flush(struct channel *c)
     channel_graceful_restart_unlock(c);
 
   CALL(c->channel->shutdown, c);
+
+  if (c->in_table && c->in_table->compact)
+    channel_reset_import(c);
 
   /* This have to be done in here, as channel pool is freed before channel_do_down() */
   bmap_free(&c->export_map);

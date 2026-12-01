@@ -95,6 +95,7 @@
 #undef LOCAL_DEBUG
 
 #include "nest/bird.h"
+#include "nest/rt-compact.h"
 #include "nest/route.h"
 #include "nest/protocol.h"
 #include "nest/iface.h"
@@ -1862,6 +1863,12 @@ rt_refresh_begin(rtable *t, struct channel *c)
   if (c->debug & D_EVENTS)
     log(L_TRACE "%s.%s: Route refresh begin", c->proto->name, c->name);
 
+  if (t->compact)
+  {
+    rt_compact_refresh(t);
+    return;
+  }
+
   FIB_WALK(&t->fib, net, n)
     {
       rte *e;
@@ -2218,6 +2225,9 @@ rt_free(resource *_r)
 
   DBG("Deleting routing table %s\n", r->name);
   ASSERT_DIE(r->use_count == 0);
+
+  if (r->compact)
+    rt_compact_destroy(r);
 
   if (r->internal)
     return;
@@ -3119,9 +3129,42 @@ do_feed_channel(struct channel *c, net *n, rte *e)
  * has something to do. (We avoid transferring all the routes in single pass in
  * order not to monopolize CPU time.)
  */
+static int
+rt_feed_compact(struct channel *c)
+{
+  rtable *tab = c->table;
+  struct rt_compact_iter *it = &c->compact_feed;
+  u32 prefix, id;
+
+  ASSERT(c->ra_mode == RA_ANY);
+  if (!c->feed_active)
+  {
+    rt_compact_iter_start(tab, it);
+    c->feed_active = 1;
+  }
+
+  for (uint budget = 256; budget; budget--)
+  {
+    if ((c->export_state != ES_FEEDING) || !rt_compact_next(tab, it, &prefix, &id))
+    {
+      rt_compact_iter_stop(it);
+      c->feed_active = 0;
+      return 1;
+    }
+    struct rt_compact_view view;
+    rt_compact_view(tab, prefix, id, &view);
+    do_feed_channel(c, &view.network, &view.route);
+  }
+  return 0;
+}
+
+
 int
 rt_feed_channel(struct channel *c)
 {
+  if (c->table->compact)
+    return rt_feed_compact(c);
+
   struct fib_iterator *fit = &c->feed_fit;
   int max_feed = 256;
 
@@ -3189,7 +3232,10 @@ rt_feed_channel_abort(struct channel *c)
   if (c->feed_active)
     {
       /* Unlink the iterator */
-      fit_get(&c->table->fib, &c->feed_fit);
+      if (c->table->compact)
+	rt_compact_iter_stop(&c->compact_feed);
+      else
+	fit_get(&c->table->fib, &c->feed_fit);
       c->feed_active = 0;
     }
 }
@@ -3199,10 +3245,106 @@ rt_feed_channel_abort(struct channel *c)
  *	Import table
  */
 
+static int
+rte_update_in_compact(struct channel *c, const net_addr *addr, rte *new, struct rte_src *src)
+{
+  rtable *tab = c->in_table;
+  u32 prefix = rt_compact_prefix(tab, addr);
+  u32 *pos = rt_compact_find(tab, prefix, src);
+  u32 id = pos ? *pos : 0;
+  struct rt_compact_view before, after;
+  bool notify = !EMPTY_LIST(tab->channels);
+
+  if (!id && !new)
+  {
+    c->stats.imp_withdraws_received++;
+    c->stats.imp_withdraws_ignored++;
+    return 0;
+  }
+
+  if (new && !rta_is_cached(new->attrs))
+    new->attrs = rta_lookup(new->attrs);
+
+  if (id)
+  {
+    struct rt_compact_route *entry = rt_compact_entry(tab, id);
+    if (new && (entry->attrs == new->attrs) && !((entry->flags ^ new->flags) & REF_FILTERED))
+    {
+      if (entry->flags & (REF_STALE | REF_DISCARD | REF_MODIFY))
+      {
+	entry->flags &= ~(REF_STALE | REF_DISCARD | REF_MODIFY);
+	return 1;
+      }
+      goto ignore;
+    }
+
+    if (notify)
+      rt_compact_view(tab, prefix, id, &before);
+
+    if (new)
+    {
+      rta *old_attrs = entry->attrs;
+      entry->attrs = rta_clone(new->attrs);
+      entry->lastmod = current_time();
+      entry->flags = new->flags & ~REF_COW;
+      entry->pflags = new->pflags;
+      if (notify)
+      {
+	rt_compact_view(tab, prefix, id, &after);
+	rte_announce(tab, RA_ANY, &after.network, &after.route, &before.route, NULL, NULL);
+      }
+      rta_free(old_attrs);
+    }
+    else
+    {
+      if (notify)
+      {
+	before.network.routes = NULL;
+	rte_announce(tab, RA_ANY, &before.network, NULL, &before.route, NULL, NULL);
+      }
+      rt_compact_remove(tab, prefix, pos);
+    }
+    return 1;
+  }
+
+  struct channel_limit *l = &c->rx_limit;
+  if (l->action)
+  {
+    if (tab->rt_count >= l->limit)
+      channel_notify_limit(c, l, PLD_RX, tab->rt_count);
+    if (l->state == PLS_BLOCKED)
+    {
+      after.network = (net) { .routes = new };
+      net_copy(after.network.n.addr, addr);
+      new->net = &after.network;
+      rte_trace_in(D_FILTERS, c, new, "ignored [limit]");
+      goto ignore;
+    }
+  }
+
+  id = rt_compact_insert(tab, addr, &prefix, pos, new);
+  if (notify)
+  {
+    rt_compact_view(tab, prefix, id, &after);
+    rte_announce(tab, RA_ANY, &after.network, &after.route, NULL, NULL, NULL);
+  }
+  return 1;
+
+ignore:
+  c->stats.imp_updates_received++;
+  c->stats.imp_updates_ignored++;
+  rte_free(new);
+  return 0;
+}
+
+
 int
 rte_update_in(struct channel *c, const net_addr *n, rte *new, struct rte_src *src)
 {
   struct rtable *tab = c->in_table;
+  if (tab->compact)
+    return rte_update_in_compact(c, n, new, src);
+
   rte *old, **pos;
   net *net;
 
@@ -3319,6 +3461,35 @@ drop_withdraw:
   return 0;
 }
 
+static int
+rt_reload_compact(struct channel *c)
+{
+  rtable *tab = c->in_table;
+  struct rt_compact_iter *it = &c->compact_reload;
+  u32 prefix, id;
+
+  if (!c->reload_active)
+  {
+    rt_compact_iter_start(tab, it);
+    c->reload_active = 1;
+  }
+
+  for (uint budget = 64; budget; budget--)
+  {
+    if (!rt_compact_next(tab, it, &prefix, &id))
+    {
+      rt_compact_iter_stop(it);
+      c->reload_active = 0;
+      return 1;
+    }
+    struct rt_compact_view view;
+    rt_compact_view(tab, prefix, id, &view);
+    rte_update2(c, view.network.n.addr, rte_do_cow(&view.route), view.route.src);
+  }
+  return 0;
+}
+
+
 int
 rt_reload_channel(struct channel *c)
 {
@@ -3327,6 +3498,9 @@ rt_reload_channel(struct channel *c)
   int max_feed = 64;
 
   ASSERT(c->channel_state == CS_UP);
+
+  if (tab->compact)
+    return rt_reload_compact(c);
 
   if (!c->reload_active)
   {
@@ -3371,7 +3545,10 @@ rt_reload_channel_abort(struct channel *c)
   if (c->reload_active)
   {
     /* Unlink the iterator */
-    fit_get(&c->in_table->fib, &c->reload_fit);
+    if (c->in_table->compact)
+      rt_compact_iter_stop(&c->compact_reload);
+    else
+      fit_get(&c->in_table->fib, &c->reload_fit);
     c->reload_next_rte = NULL;
     c->reload_active = 0;
   }
@@ -3380,6 +3557,12 @@ rt_reload_channel_abort(struct channel *c)
 void
 rt_prune_sync(rtable *t, int all)
 {
+  if (t->compact)
+  {
+    rt_compact_prune(t, all);
+    return;
+  }
+
   struct fib_iterator fit;
 
   FIB_ITERATE_INIT(&fit, &t->fib);

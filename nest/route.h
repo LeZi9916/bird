@@ -159,12 +159,18 @@ struct rtable_config {
   btime max_settle_time;		/* Maximum settle time for notifications */
 };
 
+struct rt_compact_iter {
+  node n;
+  u32 prefix, route;
+};
+
 typedef struct rtable {
   resource r;
   node n;				/* Node in list of all tables */
   pool *rp;				/* Resource pool to allocate everything from, including itself */
   struct fib fib;
-  struct bgp_pace_table *bgp_pace;	/* Prefix IDs shared by paced BGP channels */
+  struct rt_compact *compact;	/* Optional compact import table backend */
+  struct rt_prefixes *prefixes;	/* Prefix IDs shared by internal route tables and exports */
   struct f_trie *trie;			/* Trie of prefixes defined in fib */
   char *name;				/* Name of this table */
   list channels;			/* List of attached channels (struct channel) */
@@ -381,6 +387,9 @@ struct rt_show_data {
   struct rt_show_data_rtable *tab;	/* Iterator over table list */
   struct rt_show_data_rtable *last_table; /* Last table in output */
   struct fib_iterator fit;		/* Iterator over networks in table */
+  struct rt_compact_iter compact_fit;
+  u32 compact_prefix;
+  bool compact_shown;
   struct f_trie_walk_state *walk_state;	/* Iterator over networks in trie */
   struct f_trie *walk_lock;		/* Locked trie for walking */
   int verbose, tables_defined_by;
