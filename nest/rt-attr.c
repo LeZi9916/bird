@@ -771,11 +771,91 @@ ea_same(ea_list *x, ea_list *y)
 	  a->originated != b->originated ||
 	  a->fresh != b->fresh ||
 	  a->undef != b->undef ||
-	  ((a->type & EAF_EMBEDDED) ? a->u.data != b->u.data : !adata_same(a->u.ptr, b->u.ptr)))
+	  ((a->type & EAF_EMBEDDED) ? a->u.data != b->u.data :
+	   (a->u.ptr != b->u.ptr && !adata_same(a->u.ptr, b->u.ptr))))
 	return 0;
     }
   return 1;
 }
+
+#ifdef CONFIG_BGP
+
+/* The normalized list owns one reference to each shared value it uses. */
+struct ea_shared_data {
+  struct ea_shared_data *next;
+  uint refs;
+  uint hash;
+  uint id;
+  adata value;
+};
+
+#define ESH_KEY(n)		n->id, n->hash, &n->value
+#define ESH_NEXT(n)		n->next
+#define ESH_EQ(i1,h1,a1,i2,h2,a2) ((i1) == (i2) && (h1) == (h2) && adata_same((a1), (a2)))
+#define ESH_FN(id,hash,ad)	(hash)
+#define ESH_REHASH		ea_shared_rehash
+#define ESH_PARAMS		/4, *2, 1, 1, 6, 22
+
+static HASH(struct ea_shared_data) ea_shared_hash;
+HASH_DEFINE_REHASH_FN(ESH, struct ea_shared_data)
+
+static inline int
+ea_share_value(const eattr *a)
+{
+  switch (a->id)
+  {
+  case EA_CODE(PROTOCOL_BGP, BA_COMMUNITY):
+    return a->type == EAF_TYPE_INT_SET;
+  case EA_CODE(PROTOCOL_BGP, BA_LARGE_COMMUNITY):
+    return a->type == EAF_TYPE_LC_SET;
+  case EA_CODE(PROTOCOL_BGP, BA_NEXT_HOP):
+    if (a->type != EAF_TYPE_IP_ADDRESS)
+      return 0;
+
+    if ((a->u.ptr->length != sizeof(ip_addr)) && (a->u.ptr->length != 2 * sizeof(ip_addr)))
+      return 0;
+
+    ip_addr addr;
+    memcpy(&addr, a->u.ptr->data, sizeof(addr));
+    return ipa_is_ip6(addr);
+  default:
+    return 0;
+  }
+}
+
+static const adata *
+ea_shared_get(uint id, const adata *ad)
+{
+  uint hash = mem_hash(ad->data, ad->length) ^ u32_hash(id);
+  struct ea_shared_data *s = HASH_FIND(ea_shared_hash, ESH, id, hash, ad);
+
+  if (!s)
+  {
+    s = mb_alloc(rta_pool, sizeof(*s) + ad->length);
+    s->refs = 0;
+    s->id = id;
+    s->hash = hash;
+    s->value.length = ad->length;
+    memcpy(s->value.data, ad->data, ad->length);
+    HASH_INSERT2(ea_shared_hash, ESH, rta_pool, s);
+  }
+
+  s->refs++;
+  return &s->value;
+}
+
+static void
+ea_shared_put(const adata *ad)
+{
+  struct ea_shared_data *s = SKIP_BACK(struct ea_shared_data, value, (adata *) ad);
+  if (--s->refs)
+    return;
+
+  HASH_REMOVE2(ea_shared_hash, ESH, rta_pool, s);
+  mb_free(s);
+}
+
+#endif
 
 static inline ea_list *
 ea_list_copy(ea_list *o)
@@ -791,6 +871,10 @@ ea_list_copy(ea_list *o)
   for(i=0; i<o->count; i++)
     {
       eattr *a = &o->attrs[i];
+#ifdef CONFIG_BGP
+      if (ea_share_value(a))
+	continue;
+#endif
       if (!(a->type & EAF_EMBEDDED))
 	elen += BIRD_ALIGN(sizeof(struct adata) + a->u.ptr->length, EA_DATA_ALIGN);
     }
@@ -805,6 +889,12 @@ ea_list_copy(ea_list *o)
 #ifdef CONFIG_BGP
       if ((a->id == EA_CODE(PROTOCOL_BGP, BA_COMMUNITY)) && (a->type == EAF_TYPE_INT_SET))
 	n->bgp_community_flags = bgp_community_flags(a->u.ptr);
+
+      if (ea_share_value(a))
+	{
+	  a->u.ptr = ea_shared_get(a->id, a->u.ptr);
+	  continue;
+	}
 #endif
       if (!(a->type & EAF_EMBEDDED))
 	{
@@ -829,6 +919,11 @@ ea_free(ea_list *o)
   if (o)
     {
       ASSERT(!o->next);
+#ifdef CONFIG_BGP
+      for (uint i = 0; i < o->count; i++)
+	if (ea_share_value(&o->attrs[i]))
+	  ea_shared_put(o->attrs[i].u.ptr);
+#endif
       mb_free(o);
     }
 }
@@ -1413,6 +1508,9 @@ void
 rta_init(void)
 {
   rta_pool = rp_new(&root_pool, "Attributes");
+#ifdef CONFIG_BGP
+  HASH_INIT(ea_shared_hash, rta_pool, 6);
+#endif
 
   rta_slab_[0] = sl_new(rta_pool, sizeof(rta));
   rta_slab_[1] = sl_new(rta_pool, sizeof(rta) + sizeof(u32));
