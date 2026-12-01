@@ -89,19 +89,19 @@
  */
 
 #include <stdlib.h>
-#include <netdb.h>
 
 #undef LOCAL_DEBUG
 
 #include "rpki.h"
 #include "lib/string.h"
 #include "nest/cli.h"
+#include "sysdep/unix/unix.h"
 
 /* Return values for reconfiguration functions */
 #define NEED_RESTART 		0
 #define SUCCESSFUL_RECONF 	1
 
-static int rpki_open_connection(struct rpki_cache *cache);
+static void rpki_start_connection(struct rpki_cache *cache);
 static void rpki_close_connection(struct rpki_cache *cache);
 static void rpki_schedule_next_refresh(struct rpki_cache *cache);
 static void rpki_schedule_next_retry(struct rpki_cache *cache);
@@ -263,11 +263,12 @@ rpki_cache_change_state(struct rpki_cache *cache, const enum rpki_cache_state ne
     sock *sk = cache->tr_sock->sk;
 
     if (sk == NULL || sk->fd < 0)
-      rpki_open_connection(cache);
+      rpki_start_connection(cache);
     else
+    {
       rpki_cache_change_state(cache, RPKI_CS_SYNC_START);
-
-    rpki_schedule_next_retry(cache);
+      rpki_schedule_next_retry(cache);
+    }
     break;
   }
 
@@ -397,6 +398,13 @@ rpki_stop_expire_timer_event(struct rpki_cache *cache)
 }
 
 static int
+rpki_connection_pending(struct rpki_cache *cache)
+{
+  sock *sk = cache->tr_sock->sk;
+  return cache->resolve_req || (sk && (sk->type == SK_SSH_ACTIVE) && (sk->fd < 0));
+}
+
+static int
 rpki_sync_is_stuck(struct rpki_cache *cache)
 {
   return !sk_rx_ready(cache->tr_sock->sk) && (
@@ -492,6 +500,9 @@ rpki_retry_hook(timer *tm)
     rpki_cache_change_state(cache, RPKI_CS_CONNECTING);
     break;
   }
+
+  if (rpki_connection_pending(cache))
+    return;
 
   if (cache->state != RPKI_CS_ESTABLISHED)
     rpki_schedule_next_retry(cache);
@@ -637,24 +648,72 @@ rpki_get_cache_ident(struct rpki_cache *cache)
   return rpki_tr_ident(cache->tr_sock);
 }
 
-static int
-rpki_open_connection(struct rpki_cache *cache)
+static void
+rpki_open_connection(struct rpki_cache *cache, ip_addr addr)
 {
   CACHE_TRACE(D_EVENTS, cache, "Opening a connection");
 
-  if (rpki_tr_open(cache->tr_sock) == RPKI_TR_ERROR)
-  {
+  if (rpki_tr_open(cache->tr_sock, addr) == RPKI_TR_ERROR)
     rpki_cache_change_state(cache, RPKI_CS_ERROR_TRANSPORT);
-    return RPKI_TR_ERROR;
+  else if (rpki_connection_pending(cache))
+    rpki_stop_retry_timer_event(cache);
+  else
+    rpki_schedule_next_retry(cache);
+}
+
+static void
+rpki_hostname_resolved(void *data, ip_addr addr, const char *error)
+{
+  struct rpki_cache *cache = data;
+  cache->resolve_req = NULL;
+
+  if (error)
+  {
+    struct rpki_config *cf = (void *) cache->p->p.cf;
+    log(L_ERR "%s: Cannot resolve hostname '%s': %s", cache->p->p.name, cf->hostname, error);
+    rpki_cache_change_state(cache, RPKI_CS_ERROR_TRANSPORT);
+  }
+  else
+    rpki_open_connection(cache, addr);
+}
+
+static void
+rpki_start_connection(struct rpki_cache *cache)
+{
+  struct rpki_config *cf = (void *) cache->p->p.cf;
+
+#if HAVE_LIBSSH
+  /* SSH resolves its own hostname as part of its asynchronous setup. */
+  if (cf->tr_config.type == RPKI_TR_SSH)
+  {
+    rpki_open_connection(cache, cf->ip);
+    return;
+  }
+#endif
+
+  if (ipa_nonzero(cf->ip))
+  {
+    rpki_open_connection(cache, cf->ip);
+    return;
   }
 
-  return RPKI_TR_SUCCESS;
+  cache->resolve_req = resolve_hostname(cache->pool, cf->hostname, SK_TCP_ACTIVE,
+					 rpki_hostname_resolved, cache);
+  if (cache->resolve_req)
+    rpki_stop_retry_timer_event(cache);
+  else
+  {
+    log(L_ERR "%s: Cannot start lookup for '%s': %m", cache->p->p.name, cf->hostname);
+    rpki_cache_change_state(cache, RPKI_CS_ERROR_TRANSPORT);
+  }
 }
 
 static void
 rpki_close_connection(struct rpki_cache *cache)
 {
   CACHE_TRACE(D_EVENTS, cache, "Closing a connection");
+  rfree(cache->resolve_req);
+  cache->resolve_req = NULL;
   rpki_tr_close(cache->tr_sock);
   proto_notify_state(&cache->p->p, PS_START);
 }

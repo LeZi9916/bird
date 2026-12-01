@@ -45,6 +45,7 @@ For compiling BIRD you need these programs and libraries:
  - GNU Bison
  - GNU M4
  - Flex
+ - POSIX threads
 
  - ncurses library
  - GNU Readline library

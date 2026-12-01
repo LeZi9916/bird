@@ -16,8 +16,17 @@
 #include <sys/time.h>
 
 #include "rpki.h"
+#include "lib/string.h"
+#include "lib/timer.h"
 
 #if HAVE_LIBSSH
+
+static void
+rpki_tr_ssh_connecting(sock *sk)
+{
+  struct rpki_cache *cache = sk->data;
+  tm_start(cache->retry_timer, cache->retry_interval S);
+}
 
 static int
 rpki_tr_ssh_open(struct rpki_tr_sock *tr)
@@ -28,12 +37,16 @@ rpki_tr_ssh_open(struct rpki_tr_sock *tr)
   sock *sk = tr->sk;
 
   sk->type = SK_SSH_ACTIVE;
-  sk->ssh = mb_allocz(sk->pool, sizeof(struct ssh_sock));
-  sk->ssh->username = ssh_cf->user;
-  sk->ssh->client_privkey_path = ssh_cf->bird_private_key;
-  sk->ssh->server_hostkey_path = ssh_cf->cache_public_key;
-  sk->ssh->subsystem = "rpki-rtr";
-  sk->ssh->state = SK_SSH_CONNECT;
+  sk->host = xstrdup(cf->hostname);
+  sk->ssh = xmalloc(sizeof(struct ssh_sock));
+  *sk->ssh = (struct ssh_sock) {
+    .username = xstrdup(ssh_cf->user),
+    .client_privkey_path = ssh_cf->bird_private_key ? xstrdup(ssh_cf->bird_private_key) : NULL,
+    .server_hostkey_path = ssh_cf->cache_public_key ? xstrdup(ssh_cf->cache_public_key) : NULL,
+    .subsystem = "rpki-rtr",
+    .connect_hook = rpki_tr_ssh_connecting,
+    .state = SK_SSH_CONNECT,
+  };
 
   if (sk_open(sk) != 0)
     return RPKI_TR_ERROR;

@@ -56,6 +56,7 @@ struct rpki_cache {
   struct rpki_proto *p;
 
   struct rpki_tr_sock *tr_sock;		/* Transport specific socket */
+  struct io_request *resolve_req;
   enum rpki_cache_state state;		/* RPKI_CS_* */
   u32 session_id;
   u8 request_session_id;		/* 1: have to request new session id; 0: we have already received session id */

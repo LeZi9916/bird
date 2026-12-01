@@ -43,7 +43,7 @@ AC_ARG_ENABLE([compact-tries],
 )
 
 AC_ARG_ENABLE([pthreads],
-  [AS_HELP_STRING([--enable-pthreads], [enable POSIX threads support @<:@try@:>@])],
+  [AS_HELP_STRING([--enable-pthreads], [enable POSIX threads support for BFD @<:@try@:>@])],
   [],
   [enable_pthreads=try]
 )
@@ -159,20 +159,25 @@ if test "$bird_cv_thread_local" = yes ; then
   AC_DEFINE([HAVE_THREAD_LOCAL], [1], [Define to 1 if _Thread_local is available])
 fi
 
-if test "$enable_pthreads" != no ; then
-  BIRD_CHECK_PTHREADS
+BIRD_CHECK_PTHREADS
+if test "$bird_cv_lib_pthreads" != yes ; then
+  AC_MSG_ERROR([POSIX threads are required for the asynchronous hostname resolver.])
+fi
+CFLAGS="$CFLAGS -pthread"
+LDFLAGS="$LDFLAGS -pthread"
 
-  if test "$bird_cv_lib_pthreads" = yes ; then
+if test "$enable_pthreads" != no ; then
+  BIRD_CHECK_PTHREAD_SPINLOCKS
+
+  if test "$bird_cv_pthread_spinlocks" = yes ; then
     AC_DEFINE([USE_PTHREADS], [1], [Define to 1 if pthreads are enabled])
-    CFLAGS="$CFLAGS -pthread"
-    LDFLAGS="$LDFLAGS -pthread"
     proto_bfd=bfd
   elif test "$enable_pthreads" = yes ; then
-    AC_MSG_ERROR([POSIX threads not available.])
+    AC_MSG_ERROR([POSIX spinlocks are required for BFD.])
   fi
 
   if test "$enable_pthreads" = try ; then
-    enable_pthreads="$bird_cv_lib_pthreads"
+    enable_pthreads="$bird_cv_pthread_spinlocks"
   fi
 fi
 
@@ -542,7 +547,7 @@ AC_MSG_RESULT([        System configuration:	$sysdesc])
 AC_MSG_RESULT([        Debugging:		$enable_debug])
 AC_MSG_RESULT([        Sanitization:		$sanitization_str])
 AC_MSG_RESULT([        Compact tries:		$enable_compact_tries])
-AC_MSG_RESULT([        POSIX threads:		$enable_pthreads])
+AC_MSG_RESULT([        POSIX threads for BFD:	$enable_pthreads])
 AC_MSG_RESULT([        Routing protocols:	$protocols])
 AC_MSG_RESULT([        LibSSH support in RPKI:	$enable_libssh])
 AC_MSG_RESULT([        Kernel MPLS support:	$enable_mpls_kernel])

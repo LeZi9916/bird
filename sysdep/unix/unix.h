@@ -114,7 +114,19 @@ struct rfile *rf_fdopen(pool *p, int fd, const char *mode);
 void *rf_file(struct rfile *f);
 int rf_fileno(struct rfile *f);
 void test_old_bird(const char *path);
-ip_addr resolve_hostname(const char *host, int type, const char **err_msg);
+
+struct io_request;
+struct io_job {
+  node n;
+  struct io_request *request;
+  void (*run)(struct io_job *);
+  void (*done)(struct io_job *, void *);
+  void (*free)(struct io_job *);
+};
+
+struct io_request *io_submit_job(pool *p, struct io_job *job, void *data);
+struct io_request *resolve_hostname(pool *p, const char *host, int type,
+				    void (*hook)(void *, ip_addr, const char *), void *data);
 
 struct dump_request *dump_to_file_init(off_t offset);
 void dump_to_file_run(struct dump_request *dr, const char *file, const char *what, void (*dump)(struct dump_request *));
@@ -145,8 +157,7 @@ struct log_config {
   const char *host;			/* UDP log dst host name */
   ip_addr ip;				/* UDP log dst IP address */
   uint port;				/* UDP log dst port */
+  struct io_request *resolve_req;
 };
-
-int log_open_udp(struct log_config *l, pool *p);
 
 #endif

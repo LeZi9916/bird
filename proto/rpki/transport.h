@@ -45,7 +45,7 @@ struct rpki_tr_sock {
   bool sk_closed;			/* Socket close detection flag */
 };
 
-int rpki_tr_open(struct rpki_tr_sock *tr);
+int rpki_tr_open(struct rpki_tr_sock *tr, ip_addr addr);
 void rpki_tr_close(struct rpki_tr_sock *tr);
 const char *rpki_tr_ident(struct rpki_tr_sock *tr);
 

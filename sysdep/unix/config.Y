@@ -70,12 +70,7 @@ log_file:
    }
  | SYSLOG syslog_name { this_log->fh = NULL; new_config->syslog_name = $2; }
  | STDERR { this_log->fh = stderr; }
- | UDP log_udp_host log_udp_port {
-     this_log->udp_flag = 1;
-
-     if (!parse_and_exit)
-       log_open_udp(this_log, new_config->pool);
-   }
+ | UDP log_udp_host log_udp_port { this_log->udp_flag = 1; }
  ;
 
 log_udp_host: text_or_ipa

@@ -36,8 +36,6 @@ AC_DEFUN([BIRD_CHECK_PTHREADS],
 	    [
 	      pthread_t pt;
 	      pthread_create(&pt, NULL, NULL, NULL);
-	      pthread_spinlock_t lock;
-	      pthread_spin_lock(&lock);
 	    ]
 	  )
 	],
@@ -48,6 +46,22 @@ AC_DEFUN([BIRD_CHECK_PTHREADS],
   )
 
   CFLAGS="$bird_tmp_cflags"
+])
+
+AC_DEFUN([BIRD_CHECK_PTHREAD_SPINLOCKS],
+[
+  AC_CACHE_CHECK(
+    [for POSIX spinlocks],
+    [bird_cv_pthread_spinlocks],
+    [AC_LINK_IFELSE(
+      [AC_LANG_PROGRAM(
+	[ #include <pthread.h> ],
+	[ pthread_spinlock_t lock; pthread_spin_init(&lock, PTHREAD_PROCESS_PRIVATE); ]
+      )],
+      [bird_cv_pthread_spinlocks=yes],
+      [bird_cv_pthread_spinlocks=no]
+    )]
+  )
 ])
 
 AC_DEFUN([BIRD_CHECK_MPLS_KERNEL],

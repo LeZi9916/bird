@@ -31,7 +31,6 @@
 #include <netinet/tcp.h>
 #include <netinet/udp.h>
 #include <netinet/icmp6.h>
-#include <netdb.h>
 
 #include "nest/bird.h"
 #include "lib/lists.h"
@@ -982,6 +981,7 @@ sk_ssh_free(sock *s)
     return;
 
   s->ssh = NULL;
+  rfree(ssh->connect_req);
 
   if (ssh->channel)
   {
@@ -995,8 +995,13 @@ sk_ssh_free(sock *s)
   {
     ssh_disconnect(ssh->session);
     ssh_free(ssh->session);
-    ssh->session = NULL;
   }
+
+  xfree((char *) s->host);
+  xfree((char *) ssh->username);
+  xfree((char *) ssh->client_privkey_path);
+  xfree((char *) ssh->server_hostkey_path);
+  xfree(ssh);
 }
 #endif
 
@@ -1130,9 +1135,6 @@ sk_setup(sock *s)
 {
   int y = 1;
   int fd = s->fd;
-
-  if (s->type == SK_SSH_ACTIVE)
-    return 0;
 
   if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
     ERR("O_NONBLOCK");
@@ -1361,8 +1363,6 @@ sk_passive_connected(sock *s, int type)
 static int
 sk_ssh_connect(sock *s)
 {
-  s->fd = ssh_get_fd(s->ssh->session);
-
   /* Big fall thru automata */
   switch (s->ssh->state)
   {
@@ -1371,10 +1371,6 @@ sk_ssh_connect(sock *s)
     switch (ssh_connect(s->ssh->session))
     {
     case SSH_AGAIN:
-      /* A quick look into libSSH shows that ssh_get_fd() should return non-(-1)
-       * after SSH_AGAIN is returned by ssh_connect(). This is however nowhere
-       * documented but our code relies on that.
-       */
       return SSH_AGAIN;
 
     case SSH_OK:
@@ -1498,10 +1494,63 @@ sk_ssh_connect(sock *s)
   return SSH_OK;
 }
 
-/*
- * Return file descriptor number if success
- * Return -1 if failed
- */
+struct ssh_connect_job {
+  struct io_job job;
+  ssh_session session;
+  int status;
+};
+
+static void
+ssh_connect_run(struct io_job *io)
+{
+  struct ssh_connect_job *job = (void *) io;
+
+  /* Even in nonblocking mode, the first ssh_connect() resolves hostnames. */
+  job->status = ssh_connect(job->session);
+}
+
+static void
+ssh_connect_done(struct io_job *io, void *data)
+{
+  struct ssh_connect_job *job = (void *) io;
+  sock *s = data;
+
+  ssh_session session = job->session;
+  job->session = NULL;
+  s->ssh->session = session;
+  s->ssh->connect_req = NULL;
+
+  int fd = ssh_get_fd(session);
+  if ((job->status == SSH_ERROR) || (fd < 0))
+  {
+    s->err = ssh_get_error(session);
+    s->err_hook(s, ssh_get_error_code(session) ?: EIO);
+    return;
+  }
+
+  if (job->status == SSH_OK)
+    s->ssh->state = SK_SSH_SERVER_KNOWN;
+
+  s->fd = fd;
+  if (!(s->flags & SKF_THREAD))
+    sk_insert(s);
+
+  if (s->ssh->connect_hook)
+    s->ssh->connect_hook(s);
+}
+
+static void
+ssh_connect_free(struct io_job *io)
+{
+  struct ssh_connect_job *job = (void *) io;
+  if (job->session)
+  {
+    ssh_disconnect(job->session);
+    ssh_free(job->session);
+  }
+  xfree(job);
+}
+
 static int
 sk_open_ssh(sock *s)
 {
@@ -1510,8 +1559,7 @@ sk_open_ssh(sock *s)
 
   ssh_session sess = ssh_new();
   if (sess == NULL)
-    ERR2("Cannot create a ssh session");
-  s->ssh->session = sess;
+    ERR_MSG("Cannot create a ssh session");
 
   const int verbosity = SSH_LOG_NOLOG;
   ssh_options_set(sess, SSH_OPTIONS_LOG_VERBOSITY, &verbosity);
@@ -1528,24 +1576,24 @@ sk_open_ssh(sock *s)
 
   ssh_set_blocking(sess, 0);
 
-  switch (sk_ssh_connect(s))
+  struct ssh_connect_job *job = xmalloc(sizeof(*job));
+  *job = (struct ssh_connect_job) {
+    .job = { .run = ssh_connect_run, .done = ssh_connect_done, .free = ssh_connect_free },
+    .session = sess,
+  };
+
+  /* The socket destructor cancels this request, including during pool teardown. */
+  s->ssh->connect_req = io_submit_job(&root_pool, &job->job, s);
+  if (!s->ssh->connect_req)
   {
-  case SSH_AGAIN:
-    break;
-
-  case SSH_OK:
-    sk_ssh_connected(s);
-    break;
-
-  case SSH_ERROR:
-    ERR2(ssh_get_error(sess));
-    break;
+    int err = errno;
+    ssh_connect_free(&job->job);
+    errno = err;
+    ERR("Cannot start SSH connection");
   }
 
-  return ssh_get_fd(sess);
-
- err:
-  return -1;
+  s->ttx = "";			/* Force s->ttx != s->tpos */
+  return 0;
 }
 #endif
 
@@ -1616,9 +1664,7 @@ sk_open(sock *s)
 
 #ifdef HAVE_LIBSSH
   case SK_SSH_ACTIVE:
-    s->ttx = "";			/* Force s->ttx != s->tpos */
-    fd = sk_open_ssh(s);
-    break;
+    return sk_open_ssh(s);
 #endif
 
   case SK_UDP:
@@ -1723,7 +1769,6 @@ sk_open(sock *s)
     sk_alloc_bufs(s);
     break;
 
-  case SK_SSH_ACTIVE:
   case SK_MAGIC:
     break;
 
@@ -2678,37 +2723,4 @@ test_old_bird(const char *path)
   if (connect(fd, (struct sockaddr *) &sa, SUN_LEN(&sa)) == 0)
     die("I found another BIRD running.");
   close(fd);
-}
-
-
-/*
- *	DNS resolver
- */
-
-ip_addr
-resolve_hostname(const char *host, int type, const char **err_msg)
-{
-  struct addrinfo *res;
-  struct addrinfo hints = {
-    .ai_family = AF_UNSPEC,
-    .ai_socktype = (type == SK_UDP) ? SOCK_DGRAM : SOCK_STREAM,
-    .ai_flags = AI_ADDRCONFIG,
-  };
-
-  *err_msg = NULL;
-
-  int err_code = getaddrinfo(host, NULL, &hints, &res);
-  if (err_code != 0)
-  {
-    *err_msg = gai_strerror(err_code);
-    return IPA_NONE;
-  }
-
-  ip_addr addr = IPA_NONE;
-  uint unused;
-
-  sockaddr_read((sockaddr *) res->ai_addr, res->ai_family, &addr, NULL, &unused);
-  freeaddrinfo(res);
-
-  return addr;
 }

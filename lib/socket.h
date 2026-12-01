@@ -18,6 +18,7 @@
 #endif
 
 #ifdef HAVE_LIBSSH
+struct birdsock;
 struct ssh_sock {
     const char *username;		/* (Required) SSH user name */
     const char *server_hostkey_path;	/* (Optional) Filepath to the SSH public key of remote side, can be knownhost file */
@@ -25,6 +26,8 @@ struct ssh_sock {
     const char *subsystem;		/* (Optional) Name of SSH subsytem */
     ssh_session session;		/* Internal */
     ssh_channel channel;		/* Internal */
+    struct io_request *connect_req;	/* Initial connection in a worker */
+    void (*connect_hook)(struct birdsock *);	/* TCP socket is ready for SSH handshake */
     int state;				/* Internal */
 #define SK_SSH_CONNECT		0	/* Start state */
 #define SK_SSH_SERVER_KNOWN	1	/* Internal */

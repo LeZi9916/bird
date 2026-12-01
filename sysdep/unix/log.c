@@ -139,53 +139,49 @@ log_rotate(struct log_config *l)
   return log_open(l);
 }
 
-/* Expected to be called during config parsing */
-int
-log_open_udp(struct log_config *l, pool *p)
+static void
+log_open_udp(struct log_config *l, ip_addr addr)
 {
-  ASSERT(l->host || ipa_nonzero(l->ip));
-
-  if (l->host && ipa_zero(l->ip))
-  {
-    const char *err_msg;
-    l->ip = resolve_hostname(l->host, SK_UDP, &err_msg);
-
-    if (ipa_zero(l->ip))
-    {
-      cf_warn("Cannot resolve hostname '%s': %s", l->host, err_msg);
-      goto err0;
-    }
-  }
-
+  pool *p = config->pool;
   sock *sk = sk_new(p);
   sk->type = SK_UDP;
-  sk->daddr = l->ip;
+  sk->daddr = addr;
   sk->dport = l->port;
   sk->flags = SKF_CONNECT | SKF_THREAD;
 
   if (sk_open(sk) < 0)
   {
-    cf_warn("Cannot open UDP log socket: %s%#m", sk->err);
-    goto err1;
+    log(L_WARN "Cannot open UDP log socket for %I:%u: %s%#m", addr, l->port, sk->err);
+    goto done;
   }
 
-  /* Move fd from sk resource to rf resource */
-  l->rf = rf_fdopen(p, sk->fd, "a");
-  if (!l->rf)
-    goto err1;
+  struct rfile *rf = rf_fdopen(p, sk->fd, "a");
+  if (!rf)
+  {
+    log(L_WARN "Cannot open UDP log stream for %I:%u: %m", addr, l->port);
+    goto done;
+  }
 
-  l->fh = rf_file(l->rf);
+  log_lock();
+  l->rf = rf;
+  l->fh = rf_file(rf);
+  log_unlock();
 
   sk->fd = -1;
+done:
   rfree(sk);
+}
 
-  return 0;
+static void
+log_hostname_resolved(void *data, ip_addr addr, const char *error)
+{
+  struct log_config *l = data;
+  l->resolve_req = NULL;
 
-err1:
-  rfree(sk);
-err0:
-  l->mask = 0;
-  return -1;
+  if (error)
+    log(L_WARN "Cannot resolve UDP log hostname '%s': %s", l->host, error);
+  else
+    log_open_udp(l, addr);
 }
 
 /**
@@ -212,7 +208,7 @@ log_commit(int class, buffer *buf)
   log_lock();
   WALK_LIST(l, *current_log_list)
     {
-      if (!(l->mask & (1 << class)))
+      if (!(l->mask & (1 << class)) || (l->udp_flag && !l->fh))
 	continue;
       if (l->fh)
 	{
@@ -462,8 +458,13 @@ log_switch(int initial, list *logs, const char *new_syslog_name)
   /* Close the logs to avoid pinning them on disk when deleted */
   if (current_log_list)
     WALK_LIST(l, *current_log_list)
+    {
       if (l->filename && l->rf)
 	log_close(l);
+
+      rfree(l->resolve_req);
+      l->resolve_req = NULL;
+    }
 
   /* Reopen the logs, needed for 'configure undo' */
   if (logs)
@@ -495,6 +496,19 @@ log_switch(int initial, list *logs, const char *new_syslog_name)
 done:
   /* Logs exchange done, let the threads log as before */
   log_unlock();
+
+  WALK_LIST(l, *logs)
+    if (l->udp_flag && !l->rf)
+    {
+      if (!l->host)
+	log_open_udp(l, l->ip);
+      else
+      {
+	l->resolve_req = resolve_hostname(config->pool, l->host, SK_UDP, log_hostname_resolved, l);
+	if (!l->resolve_req)
+	  log(L_WARN "Cannot start lookup for UDP log hostname '%s': %m", l->host);
+      }
+    }
 }
 
 void
