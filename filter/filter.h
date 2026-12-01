@@ -71,6 +71,7 @@ void filters_dump_all(struct dump_request *);
 #define FILTER_REJECT ((struct filter *) 1)
 #define FILTER_UNDEF  ((struct filter *) 2)	/* Used in BGP */
 
+#define FF_IMPORT_DELTA 4		/* Preserve pre-policy attributes as a shared base */
 #define FF_SILENT 2			/* Silent filter execution */
 
 /* Custom route attributes */

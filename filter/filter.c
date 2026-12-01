@@ -307,7 +307,8 @@ f_run_args(const struct filter *filter, struct rte **rte, struct linpool *tmp_po
      */
     if (!rte_cow) {
       /* Cache the new attrs */
-      (*filter_state.rte)->attrs = rta_lookup((*filter_state.rte)->attrs);
+      ea_list *base = (flags & FF_IMPORT_DELTA) ? filter_state.old_rta->eattrs : NULL;
+      (*filter_state.rte)->attrs = rta_lookup_base((*filter_state.rte)->attrs, base);
 
       /* Drop cached ea_list pointer */
       filter_state.eattrs = NULL;

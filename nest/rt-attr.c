@@ -750,32 +750,80 @@ ea_merge(ea_list *e, ea_list *t)
  * ea_same() compares two normalized attribute lists @x and @y and returns
  * 1 if they contain the same attributes, 0 otherwise.
  */
+static inline bool
+ea_attr_same(const eattr *a, const eattr *b)
+{
+  return a->id == b->id &&
+    a->flags == b->flags &&
+    a->type == b->type &&
+    a->originated == b->originated &&
+    a->fresh == b->fresh &&
+    a->undef == b->undef &&
+    ((a->type & EAF_EMBEDDED) ? a->u.data == b->u.data :
+     (a->u.ptr == b->u.ptr || adata_same(a->u.ptr, b->u.ptr)));
+}
+
+struct ea_effective_iter {
+  const eattr *next, *end, *base, *base_end;
+};
+
+static inline struct ea_effective_iter
+ea_effective_begin(ea_list *list)
+{
+  struct ea_effective_iter it = { .next = list->attrs, .end = list->attrs + list->count };
+  if (list->flags & EALF_DELTA)
+  {
+    it.base = list->next->attrs;
+    it.base_end = it.base + list->next->count;
+  }
+  return it;
+}
+
+static inline const eattr *
+ea_effective_next(struct ea_effective_iter *it)
+{
+  while (it->next != it->end)
+  {
+    const eattr *a = it->next;
+    if ((it->base != it->base_end) && (it->base->id < a->id))
+      return it->base++;
+    it->next++;
+    if ((it->base != it->base_end) && (it->base->id == a->id))
+      it->base++;
+    if (!a->undef)
+      return a;
+  }
+  return (it->base != it->base_end) ? it->base++ : NULL;
+}
+
 int
 ea_same(ea_list *x, ea_list *y)
 {
-  int c;
-
+  if (x == y)
+    return 1;
   if (!x || !y)
-    return x == y;
-  ASSERT(!x->next && !y->next);
-  if (x->count != y->count)
     return 0;
-  for(c=0; c<x->count; c++)
-    {
-      eattr *a = &x->attrs[c];
-      eattr *b = &y->attrs[c];
 
-      if (a->id != b->id ||
-	  a->flags != b->flags ||
-	  a->type != b->type ||
-	  a->originated != b->originated ||
-	  a->fresh != b->fresh ||
-	  a->undef != b->undef ||
-	  ((a->type & EAF_EMBEDDED) ? a->u.data != b->u.data :
-	   (a->u.ptr != b->u.ptr && !adata_same(a->u.ptr, b->u.ptr))))
+  if (!((x->flags | y->flags) & EALF_DELTA))
+  {
+    ASSERT(!x->next && !y->next);
+    if (x->count != y->count)
+      return 0;
+    for (uint i = 0; i < x->count; i++)
+      if (!ea_attr_same(x->attrs + i, y->attrs + i))
 	return 0;
-    }
-  return 1;
+    return 1;
+  }
+
+  struct ea_effective_iter a = ea_effective_begin(x), b = ea_effective_begin(y);
+  while (1)
+  {
+    const eattr *left = ea_effective_next(&a), *right = ea_effective_next(&b);
+    if (!left || !right)
+      return left == right;
+    if (!ea_attr_same(left, right))
+      return 0;
+  }
 }
 
 #ifdef CONFIG_BGP
@@ -808,16 +856,13 @@ ea_share_value(const eattr *a)
     return a->type == EAF_TYPE_INT_SET;
   case EA_CODE(PROTOCOL_BGP, BA_LARGE_COMMUNITY):
     return a->type == EAF_TYPE_LC_SET;
+  case EA_CODE(PROTOCOL_BGP, BA_AS_PATH):
+    return a->type == EAF_TYPE_AS_PATH;
+  case EA_CODE(PROTOCOL_BGP, BA_EXT_COMMUNITY):
+    return a->type == EAF_TYPE_EC_SET;
   case EA_CODE(PROTOCOL_BGP, BA_NEXT_HOP):
-    if (a->type != EAF_TYPE_IP_ADDRESS)
-      return 0;
-
-    if ((a->u.ptr->length != sizeof(ip_addr)) && (a->u.ptr->length != 2 * sizeof(ip_addr)))
-      return 0;
-
-    ip_addr addr;
-    memcpy(&addr, a->u.ptr->data, sizeof(addr));
-    return ipa_is_ip6(addr);
+    return (a->type == EAF_TYPE_IP_ADDRESS) &&
+      ((a->u.ptr->length == sizeof(ip_addr)) || (a->u.ptr->length == 2 * sizeof(ip_addr)));
   default:
     return 0;
   }
@@ -857,75 +902,178 @@ ea_shared_put(const adata *ad)
 
 #endif
 
-static inline ea_list *
-ea_list_copy(ea_list *o)
-{
-  ea_list *n;
-  unsigned i, adpos, elen;
+struct ea_cached {
+  struct ea_cached *next;
+  uint refs, hash;
+  ea_list list;
+};
 
+#define EAC_KEY(n)		(n)->hash, &(n)->list
+#define EAC_NEXT(n)		(n)->next
+#define EAC_EQ(h1,a1,h2,a2)	((h1) == (h2) && ea_same((a1), (a2)))
+#define EAC_FN(hash,ea)		(hash)
+#define EAC_REHASH		ea_cached_rehash
+#define EAC_PARAMS		/4, *2, 1, 1, 6, 22
+
+static HASH(struct ea_cached) ea_cached_hash;
+HASH_DEFINE_REHASH_FN(EAC, struct ea_cached)
+
+static inline struct ea_cached *
+ea_cached_entry(ea_list *list)
+{
+  ASSERT(list->flags & EALF_CACHED);
+  return SKIP_BACK(struct ea_cached, list, list);
+}
+
+static uint
+ea_storage_size(const ea_list *list)
+{
+  uint size = sizeof(struct ea_cached) + sizeof(eattr) * list->count;
+  for (uint i = 0; i < list->count; i++)
+  {
+    const eattr *a = &list->attrs[i];
+    if ((a->type & EAF_EMBEDDED) || a->undef)
+      continue;
+#ifdef CONFIG_BGP
+    if (ea_share_value(a))
+      continue;
+#endif
+    size += BIRD_ALIGN(sizeof(struct adata) + a->u.ptr->length, EA_DATA_ALIGN);
+  }
+  return size;
+}
+
+#ifdef CONFIG_BGP
+
+static uint
+ea_make_delta(ea_list *full, ea_list *base, eattr *delta)
+{
+  uint j = 0, k = 0, count = 0;
+  while ((j < full->count) || (k < base->count))
+  {
+    const eattr *a = j < full->count ? full->attrs + j : NULL;
+    const eattr *b = k < base->count ? base->attrs + k : NULL;
+    if (a && b && (a->id == b->id))
+    {
+      j++;
+      k++;
+      if (ea_attr_same(a, b))
+	continue;
+    }
+    else if (a && (!b || (a->id < b->id)))
+      j++;
+    else
+    {
+      a = NULL;
+      k++;
+    }
+
+    uint id = (a ?: b)->id;
+    if ((id != EA_CODE(PROTOCOL_BGP, BA_LOCAL_PREF)) &&
+	(id != EA_CODE(PROTOCOL_BGP, BA_LARGE_COMMUNITY)))
+      return 0;
+
+    delta[count++] = a ? *a : (eattr) {
+      .id = id, .type = EAF_TYPE_INT, .undef = 1, .originated = b->originated,
+    };
+  }
+  return count;
+}
+
+#endif
+
+static ea_list *
+ea_list_copy(ea_list *o, uint hash, ea_list *base UNUSED)
+{
   if (!o)
     return NULL;
-  ASSERT(!o->next);
-  elen = adpos = sizeof(ea_list) + sizeof(eattr) * o->count;
 
-  for(i=0; i<o->count; i++)
-    {
-      eattr *a = &o->attrs[i];
+  struct ea_cached *cached = HASH_FIND(ea_cached_hash, EAC, hash, o);
+  if (cached)
+  {
+    cached->refs++;
+    return &cached->list;
+  }
+
+  uint size = ea_storage_size(o);
 #ifdef CONFIG_BGP
-      if (ea_share_value(a))
-	continue;
-#endif
-      if (!(a->type & EAF_EMBEDDED))
-	elen += BIRD_ALIGN(sizeof(struct adata) + a->u.ptr->length, EA_DATA_ALIGN);
-    }
+  struct {
+    ea_list list;
+    eattr deltas[2];
+  } delta;
+  if (base && (base->flags & EALF_CACHED))
+  {
+    if (base->flags & EALF_DELTA)
+      base = base->next;
 
-  n = mb_alloc(rta_pool, elen);
-  memcpy(n, o, adpos);
+    delta.list = (ea_list) { .next = base, .flags = EALF_SORTED | EALF_DELTA,
+			     .bgp_community_flags = base->bgp_community_flags,
+			     .count = ea_make_delta(o, base, delta.deltas) };
+    if (delta.list.count && (mb_allocated_size(ea_storage_size(&delta.list)) < mb_allocated_size(size)))
+    {
+      o = &delta.list;
+      size = ea_storage_size(o);
+      ea_cached_entry(base)->refs++;
+    }
+  }
+#endif
+
+  cached = mb_alloc(rta_pool, size);
+  cached->refs = 1;
+  cached->hash = hash;
+  ea_list *n = &cached->list;
+  uint header = sizeof(ea_list) + sizeof(eattr) * o->count;
+  memcpy(n, o, header);
   n->flags |= EALF_CACHED;
-  n->bgp_community_flags = 0;
-  for(i=0; i<o->count; i++)
-    {
-      eattr *a = &n->attrs[i];
+  if (!(n->flags & EALF_DELTA))
+    n->bgp_community_flags = 0;
+
+  byte *data = ((byte *) n) + header;
+  for (uint i = 0; i < n->count; i++)
+  {
+    eattr *a = n->attrs + i;
+    if ((a->type & EAF_EMBEDDED) || a->undef)
+      continue;
+
 #ifdef CONFIG_BGP
-      if ((a->id == EA_CODE(PROTOCOL_BGP, BA_COMMUNITY)) && (a->type == EAF_TYPE_INT_SET))
-	n->bgp_community_flags = bgp_community_flags(a->u.ptr);
+    if ((a->id == EA_CODE(PROTOCOL_BGP, BA_COMMUNITY)) && (a->type == EAF_TYPE_INT_SET))
+      n->bgp_community_flags = bgp_community_flags(a->u.ptr);
 
-      if (ea_share_value(a))
-	{
-	  a->u.ptr = ea_shared_get(a->id, a->u.ptr);
-	  continue;
-	}
-#endif
-      if (!(a->type & EAF_EMBEDDED))
-	{
-	  uint size_u = sizeof(struct adata) + a->u.ptr->length;
-	  uint size = BIRD_ALIGN(size_u, EA_DATA_ALIGN);
-	  ASSERT_DIE(adpos + size <= elen);
-
-	  struct adata *d = ((void *) n) + adpos;
-	  memcpy(d, a->u.ptr, size_u);
-	  a->u.ptr = d;
-
-	  adpos += size;
-	}
+    if (ea_share_value(a))
+    {
+      a->u.ptr = ea_shared_get(a->id, a->u.ptr);
+      continue;
     }
-  ASSERT_DIE(adpos == elen);
+#endif
+    uint len = sizeof(struct adata) + a->u.ptr->length;
+    memcpy(data, a->u.ptr, len);
+    a->u.ptr = (struct adata *) data;
+    data += BIRD_ALIGN(len, EA_DATA_ALIGN);
+  }
+  ASSERT(data == ((byte *) cached) + size);
+  HASH_INSERT2(ea_cached_hash, EAC, rta_pool, cached);
   return n;
 }
 
-static inline void
-ea_free(ea_list *o)
+static void
+ea_free(ea_list *list)
 {
-  if (o)
-    {
-      ASSERT(!o->next);
+  if (!list)
+    return;
+
+  struct ea_cached *cached = ea_cached_entry(list);
+  if (--cached->refs)
+    return;
+
+  HASH_REMOVE2(ea_cached_hash, EAC, rta_pool, cached);
 #ifdef CONFIG_BGP
-      for (uint i = 0; i < o->count; i++)
-	if (ea_share_value(&o->attrs[i]))
-	  ea_shared_put(o->attrs[i].u.ptr);
+  for (uint i = 0; i < list->count; i++)
+    if (!list->attrs[i].undef && ea_share_value(&list->attrs[i]))
+      ea_shared_put(list->attrs[i].u.ptr);
 #endif
-      mb_free(o);
-    }
+  if (list->flags & EALF_DELTA)
+    ea_free(list->next);
+  mb_free(cached);
 }
 
 static int
@@ -1207,6 +1355,9 @@ ea_dump(struct dump_request *dreq, ea_list *e)
 inline uint
 ea_hash(ea_list *e)
 {
+  if (e && (e->flags & EALF_CACHED))
+    return ea_cached_entry(e)->hash;
+
   const u64 mul = 0x68576150f3d6847;
   u64 h = 0xafcef24eda8b29;
   int i;
@@ -1274,7 +1425,7 @@ rta_alloc_hash(void)
 }
 
 static inline uint
-rta_hash(rta *a)
+rta_hash(rta *a, uint ea_key)
 {
   u64 h;
   mem_hash_init(&h);
@@ -1289,7 +1440,7 @@ rta_hash(rta *a)
   MIX(pref);
 #undef MIX
 
-  return mem_hash_value(&h) ^ nexthop_hash(&(a->nh)) ^ ea_hash(a->eattrs);
+  return mem_hash_value(&h) ^ nexthop_hash(&(a->nh)) ^ ea_key;
 }
 
 static inline int
@@ -1313,14 +1464,14 @@ rta_slab(rta *a)
 }
 
 static rta *
-rta_copy(rta *o)
+rta_copy(rta *o, uint ea_key, ea_list *base)
 {
   rta *r = sl_alloc(rta_slab(o));
 
   memcpy(r, o, rta_size(o));
   r->uc = 1;
   r->nh.next = nexthop_copy(o->nh.next);
-  r->eattrs = ea_list_copy(o->eattrs);
+  r->eattrs = ea_list_copy(o->eattrs, ea_key, base);
   return r;
 }
 
@@ -1369,7 +1520,7 @@ rta_rehash(void)
  * converted to the normalized form.
  */
 rta *
-rta_lookup(rta *o)
+rta_lookup_base(rta *o, ea_list *base)
 {
   rta *r;
   uint h;
@@ -1378,12 +1529,13 @@ rta_lookup(rta *o)
   if (o->eattrs)
     ea_normalize(o->eattrs);
 
-  h = rta_hash(o);
+  uint ea_key = ea_hash(o->eattrs);
+  h = rta_hash(o, ea_key);
   for(r=rta_hash_table[h & rta_cache_mask]; r; r=r->next)
     if (r->hash_key == h && rta_same(r, o))
       return rta_clone(r);
 
-  r = rta_copy(o);
+  r = rta_copy(o, ea_key, base);
   r->hash_key = h;
   r->cached = 1;
   rt_lock_hostentry(r->hostentry);
@@ -1393,6 +1545,12 @@ rta_lookup(rta *o)
     rta_rehash();
 
   return r;
+}
+
+rta *
+rta_lookup(rta *o)
+{
+  return rta_lookup_base(o, NULL);
 }
 
 void
@@ -1493,9 +1651,12 @@ rta_show(struct cli *c, rta *a)
 {
   cli_printf(c, -1008, "\tType: %s %s", rta_src_names[a->source], ip_scope_text(a->scope));
 
-  for(ea_list *eal = a->eattrs; eal; eal=eal->next)
-    for(int i=0; i<eal->count; i++)
-      ea_show(c, &eal->attrs[i]);
+  ea_list *eal = a->eattrs;
+  if (eal && eal->next)
+    ea_normalize(eal);
+  if (eal)
+    for (uint i = 0; i < eal->count; i++)
+      ea_show(c, eal->attrs + i);
 }
 
 /**
@@ -1508,6 +1669,7 @@ void
 rta_init(void)
 {
   rta_pool = rp_new(&root_pool, "Attributes");
+  HASH_INIT(ea_cached_hash, rta_pool, 6);
 #ifdef CONFIG_BGP
   HASH_INIT(ea_shared_hash, rta_pool, 6);
 #endif

@@ -607,6 +607,7 @@ typedef struct ea_list {
 
 #define EALF_SORTED 1			/* Attributes are sorted by code */
 #define EALF_BISECT 2			/* Use interval bisection for searching */
+#define EALF_DELTA 8			/* Cached override of a single immutable base */
 #define EALF_CACHED 4			/* Attributes belonging to cached rta */
 
 struct rte_src *rt_find_source(struct proto *p, u64 id);
@@ -736,6 +737,7 @@ int nexthop_is_sorted(struct nexthop *x);
 void rta_init(void);
 static inline size_t rta_size(const rta *a) { return sizeof(rta) + sizeof(u32)*a->nh.labels; }
 #define RTA_MAX_SIZE (sizeof(rta) + sizeof(u32)*MPLS_MAX_LABEL_STACK)
+rta *rta_lookup_base(rta *, ea_list *base);
 rta *rta_lookup(rta *);			/* Get rta equivalent to this one, uc++ */
 static inline int rta_is_cached(rta *r) { return r->cached; }
 static inline rta *rta_clone(rta *r) { r->uc++; return r; }
