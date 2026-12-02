@@ -52,6 +52,7 @@
 #undef LOCAL_DEBUG
 
 #include "nest/bird.h"
+#include "nest/cli.h"
 #include "nest/iface.h"
 #include "nest/route.h"
 #include "nest/protocol.h"
@@ -122,7 +123,7 @@ kif_force_scan(void)
 void
 kif_request_scan(void)
 {
-  if (kif_proto && (kif_scan_timer->expires > (current_time() + 1 S)))
+  if (kif_proto && (!tm_active(kif_scan_timer) || (tm_remains(kif_scan_timer) > 1 S)))
     tm_start(kif_scan_timer, 1 S);
 }
 
@@ -351,6 +352,7 @@ krt_learn_scan(struct krt_proto *p, rte *e)
       else
 	{
 	  krt_trace_in(p, e, "[alien] updated");
+	  rte_readers_update(m, m->next);
 	  *mm = m->next;
 	  rte_free(m);
 	  m = NULL;
@@ -397,6 +399,7 @@ again:
 
 	  if (!(e->pflags & KRT_REF_SEEN))
 	    {
+	      rte_readers_update(e, e->next);
 	      *ee = e->next;
 	      rte_free(e);
 	      continue;
@@ -423,6 +426,8 @@ again:
 	}
 
       best->pflags |= KRT_REF_BEST;
+      if (pbest != &n->routes)
+	rte_readers_update(best, best->next);
       *pbest = best->next;
       best->next = n->routes;
       n->routes = best;
@@ -464,6 +469,7 @@ krt_learn_async(struct krt_proto *p, rte *e, int new)
 	      return;
 	    }
 	  krt_trace_in(p, e, "[alien async] updated");
+	  rte_readers_update(g, g->next);
 	  *gg = g->next;
 	  rte_free(g);
 	}
@@ -482,6 +488,7 @@ krt_learn_async(struct krt_proto *p, rte *e, int new)
   else
     {
       krt_trace_in(p, e, "[alien async] removed");
+      rte_readers_update(g, g->next);
       *gg = g->next;
       rte_free(e);
       rte_free(g);
@@ -502,6 +509,8 @@ krt_learn_async(struct krt_proto *p, rte *e, int new)
   if (best)
     {
       best->pflags |= KRT_REF_BEST;
+      if (bestp != &n->routes)
+	rte_readers_update(best, best->next);
       *bestp = best->next;
       best->next = n->routes;
       n->routes = best;
@@ -538,7 +547,8 @@ krt_dump(struct proto *P, struct dump_request *dreq)
 
   if (!KRT_CF->learn)
     return;
-  RDUMP("KRT: Table of inheritable routes\n");
+  if (!dreq->cursor)
+    RDUMP("KRT: Table of inheritable routes\n");
   rt_dump(dreq, p->krt_table);
 }
 
@@ -554,6 +564,7 @@ krt_is_installed(struct krt_proto *p, net *n)
   return n->routes && bmap_test(&p->p.main_channel->export_map, n->routes->id);
 }
 
+#ifndef KRT_ASYNC_SHUTDOWN
 static void
 krt_flush_routes(struct krt_proto *p)
 {
@@ -570,6 +581,7 @@ krt_flush_routes(struct krt_proto *p)
     }
   FIB_WALK_END;
 }
+#endif
 
 static struct rte *
 krt_export_net(struct krt_proto *p, net *net, rte **rt_free)
@@ -730,19 +742,29 @@ krt_init_scan(struct krt_proto *p)
 }
 
 static void
-krt_prune(struct krt_proto *p)
+krt_prune(void *data)
 {
-  if (p->scan_incomplete)
-  {
-    krt_request_scan(p);
-    return;
-  }
-
+  struct krt_proto *p = data;
   struct rtable *t = p->p.main_channel->table;
+  struct fib_iterator *it = p->prune_iter;
+  btime deadline = current_time_now() + 5 MS;
+  uint count = 0;
 
-  KRT_TRACE(p, D_EVENTS, "Pruning table %s", t->name);
-  FIB_WALK(&t->fib, net, n)
+  FIB_ITERATE_START(&t->fib, it, net, n)
   {
+    if (p->pending_writes >= KRT_MAX_PENDING_WRITES)
+    {
+      FIB_ITERATE_PUT(it);
+      return;
+    }
+
+    if (count++ == 256 || current_time_now() >= deadline)
+    {
+      FIB_ITERATE_PUT(it);
+      ev_schedule_work(p->prune_event);
+      return;
+    }
+
     if (p->ready && krt_is_installed(p, n) && !bmap_test(&p->seen_map, n->routes->id))
     {
       rte *rt_free = NULL;
@@ -760,7 +782,7 @@ krt_prune(struct krt_proto *p)
       lp_flush(krt_filter_lp);
     }
   }
-  FIB_WALK_END;
+  FIB_ITERATE_END;
 
 #ifdef KRT_ALLOW_LEARN
   if (KRT_CF->learn)
@@ -769,6 +791,53 @@ krt_prune(struct krt_proto *p)
 
   if (p->ready)
     p->initialized = 1;
+  p->pruning = false;
+}
+
+void
+krt_write_complete(struct krt_proto *p)
+{
+  ASSERT(p->pending_writes);
+  p->pending_writes--;
+  if (p->pruning)
+    ev_schedule_work(p->prune_event);
+}
+
+#define KPW_KEY(w)	(&(w)->dst.n)
+#define KPW_NEXT(w)	(w)->next
+#define KPW_EQ(a,b)	net_equal(a,b)
+#define KPW_FN(n)	net_hash(n)
+#define KPW_REHASH	krt_pending_rehash
+#define KPW_PARAMS	/8, *2, 1, 1, 4, 12
+
+HASH_DEFINE_REHASH_FN(KPW, struct krt_pending_write);
+
+struct krt_pending_write *
+krt_find_write(struct krt_proto *p, const net_addr *key)
+{
+  return HASH_FIND(p->writes, KPW, key);
+}
+
+void
+krt_track_write(struct krt_proto *p, struct krt_pending_write *write)
+{
+  struct krt_pending_write *old = krt_find_write(p, &write->dst.n);
+  if (old)
+    krt_untrack_write(p, old);
+
+  write->latest = true;
+  HASH_INSERT2(p->writes, KPW, p->p.pool, write);
+}
+
+bool
+krt_untrack_write(struct krt_proto *p, struct krt_pending_write *write)
+{
+  if (!write->latest)
+    return false;
+
+  HASH_REMOVE2(p->writes, KPW, p->p.pool, write);
+  write->latest = false;
+  return true;
 }
 
 void
@@ -817,6 +886,7 @@ krt_got_route_async(struct krt_proto *p, rte *e, int new, s8 src)
 static timer *krt_scan_all_timer;
 static int krt_scan_all_count;
 static bool krt_scan_all_tables;
+static bool krt_scan_all_running;
 
 static void
 krt_scan_all(timer *t UNUSED)
@@ -824,19 +894,31 @@ krt_scan_all(timer *t UNUSED)
   struct krt_proto *p;
   node *n;
 
+  if (krt_scan_all_running)
+    return;
+
+  WALK_LIST2(p, n, krt_proto_list, krt_node)
+    if (p->pruning)
+    {
+      krt_request_scan(p);
+      return;
+    }
+
   kif_force_scan();
 
   /* We need some node to decide whether to print the debug messages or not */
   p = SKIP_BACK(struct krt_proto, krt_node, NODE HEAD(krt_proto_list));
   KRT_TRACE(p, D_EVENTS, "Scanning routing table");
 
+  krt_scan_all_running = true;
   WALK_LIST2(p, n, krt_proto_list, krt_node)
-    krt_init_scan(p);
+    if (p->p.proto_state == PS_UP)
+    {
+      p->scanning = true;
+      krt_init_scan(p);
+    }
 
   krt_do_scan(NULL);
-
-  WALK_LIST2(p, n, krt_proto_list, krt_node)
-    krt_prune(p);
 }
 
 static void
@@ -882,12 +964,49 @@ krt_scan(timer *t)
 {
   struct krt_proto *p = t->data;
 
+  if (p->scanning)
+    return;
+  if (p->pruning)
+  {
+    krt_request_scan(p);
+    return;
+  }
+
   kif_force_scan();
 
   KRT_TRACE(p, D_EVENTS, "Scanning routing table");
+  p->scanning = true;
   krt_init_scan(p);
   krt_do_scan(p);
-  krt_prune(p);
+}
+
+void
+krt_scan_complete(struct krt_proto *p, bool complete)
+{
+  if (p)
+  {
+    p->scanning = false;
+    p->scan_incomplete |= !complete;
+    if (p->scan_incomplete)
+    {
+      krt_request_scan(p);
+      return;
+    }
+
+    struct rtable *tab = p->p.main_channel->table;
+    KRT_TRACE(p, D_EVENTS, "Pruning table %s", tab->name);
+    FIB_ITERATE_INIT(p->prune_iter, &tab->fib);
+    p->pruning = true;
+    ev_schedule_work(p->prune_event);
+    return;
+  }
+
+  node *n;
+  WALK_LIST2(p, n, krt_proto_list, krt_node)
+    if (p->p.proto_state == PS_UP && p->scanning)
+      krt_scan_complete(p, complete);
+
+  krt_scan_all_running = false;
 }
 
 static void
@@ -993,6 +1112,8 @@ krt_rt_notify(struct proto *P, struct channel *ch UNUSED, net *net,
 
   if (p->initialized)		/* Before first scan we don't touch the routes */
     krt_replace_rte(p, net, new, old);
+  else if (p->pruning)
+    krt_request_scan(p);
 }
 
 static void
@@ -1098,6 +1219,52 @@ krt_init(struct proto_config *CF)
   return &p->p;
 }
 
+static bool
+krt_table_draining(struct krt_proto *p)
+{
+  struct krt_proto *old;
+  node *n;
+  uint table = KRT_CF->sys.table_id;
+
+  WALK_LIST2(old, n, krt_proto_list, krt_node)
+    if (old->p.proto_state == PS_STOP && old->af == p->af &&
+        (u32) ((struct krt_config *) old->p.cf)->sys.table_id == table)
+      return true;
+  return false;
+}
+
+static bool
+krt_start_backend(struct krt_proto *p)
+{
+  if (!krt_sys_start(p))
+    return false;
+
+  add_tail(&krt_proto_list, &p->krt_node);
+  krt_scan_timer_start(p);
+  p->last_write_error = 0;
+  p->prune_event = ev_new_init(p->p.pool, krt_prune, p);
+  p->prune_iter = mb_alloc(p->p.pool, sizeof(*p->prune_iter));
+
+  if (p->p.gr_recovery && KRT_CF->graceful_restart)
+    p->p.main_channel->gr_wait = 1;
+
+  return true;
+}
+
+static void
+krt_wait_for_table(timer *t)
+{
+  struct krt_proto *p = t->data;
+  if (krt_table_draining(p))
+  {
+    tm_start(t, 100 MS);
+    return;
+  }
+
+  if (krt_start_backend(p))
+    proto_notify_state(&p->p, PS_UP);
+}
+
 static int
 krt_start(struct proto *P)
 {
@@ -1116,24 +1283,20 @@ krt_start(struct proto *P)
 
   bmap_init(&p->sync_map, p->p.pool, 1024);
   bmap_init(&p->seen_map, p->p.pool, 1024);
-  add_tail(&krt_proto_list, &p->krt_node);
+  HASH_INIT(p->writes, p->p.pool, 4);
 
 #ifdef KRT_ALLOW_LEARN
   krt_learn_init(p);
 #endif
 
-  if (!krt_sys_start(p))
+  if (krt_table_draining(p))
   {
-    rem_node(&p->krt_node);
+    timer *wait = tm_new_init(p->p.pool, krt_wait_for_table, p, 0, 0);
+    tm_start(wait, 100 MS);
     return PS_START;
   }
 
-  krt_scan_timer_start(p);
-
-  if (p->p.gr_recovery && KRT_CF->graceful_restart)
-    p->p.main_channel->gr_wait = 1;
-
-  return PS_UP;
+  return krt_start_backend(p) ? PS_UP : PS_START;
 }
 
 static int
@@ -1145,9 +1308,21 @@ krt_shutdown(struct proto *P)
     return PS_DOWN;
 
   krt_scan_timer_stop(p);
+  p->scanning = false;
+  if (p->pruning)
+  {
+    ev_postpone(p->prune_event);
+    FIB_ITERATE_UNLINK(p->prune_iter, &p->p.main_channel->table->fib);
+    p->pruning = false;
+  }
 
-  /* FIXME we should flush routes even when persist during reconfiguration */
-  if (p->initialized && !KRT_CF->persist && (P->down_code != PDC_CMD_GR_DOWN))
+  bool flush = !KRT_CF->persist && (P->down_code != PDC_CMD_GR_DOWN);
+
+#ifdef KRT_ASYNC_SHUTDOWN
+  krt_sys_begin_shutdown(p, flush);
+  return PS_STOP;
+#else
+  if (p->initialized && flush)
     krt_flush_routes(p);
 
   p->ready = 0;
@@ -1158,6 +1333,35 @@ krt_shutdown(struct proto *P)
   bmap_free(&p->sync_map);
 
   return PS_DOWN;
+#endif
+}
+
+#ifdef KRT_ASYNC_SHUTDOWN
+void
+krt_shutdown_complete(struct krt_proto *p)
+{
+  p->ready = 0;
+  p->initialized = 0;
+  krt_sys_shutdown(p);
+  rem_node(&p->krt_node);
+  bmap_free(&p->sync_map);
+  proto_notify_state(&p->p, PS_DOWN);
+}
+#endif
+
+void
+krt_show_shutdown(void)
+{
+  node *n;
+  struct krt_proto *p;
+
+  WALK_LIST2(p, n, krt_proto_list, krt_node)
+    if (p->p.proto_state == PS_STOP)
+    {
+      cli_msg(-1011, "Kernel %s is cleaning up (%u writes pending)", p->p.name, p->pending_writes);
+      if (p->last_write_error)
+	cli_msg(-1011, "Kernel %s last error: %M", p->p.name, p->last_write_error);
+    }
 }
 
 static int

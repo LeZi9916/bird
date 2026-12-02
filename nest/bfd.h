@@ -11,7 +11,8 @@
 #include "lib/resource.h"
 #include "conf/conf.h"
 
-struct bfd_session;
+struct bfd_client;
+struct proto;
 
 struct bfd_options {
   u32 min_rx_int;
@@ -28,6 +29,7 @@ struct bfd_options {
 struct bfd_request {
   resource r;
   node n;
+  node notify_node;
 
   ip_addr addr;
   ip_addr local;
@@ -38,7 +40,7 @@ struct bfd_request {
   void (*hook)(struct bfd_request *);
   void *data;
 
-  struct bfd_session *session;
+  struct bfd_client *session;
 
   u8 state;
   u8 diag;
@@ -61,6 +63,7 @@ static inline struct bfd_options * bfd_new_options(void)
 
 struct bfd_request * bfd_request_session(pool *p, ip_addr addr, ip_addr local, struct iface *iface, struct iface *vrf, void (*hook)(struct bfd_request *), void *data, const struct bfd_options *opts);
 void bfd_update_request(struct bfd_request *req, const struct bfd_options *opts);
+void bfd_update_debug(struct proto *p);
 
 static inline void cf_check_bfd(int use UNUSED) { }
 

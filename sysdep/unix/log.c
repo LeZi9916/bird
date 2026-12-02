@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <pthread.h>
 #include <time.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -35,29 +36,18 @@
 static int dbg_fd = -1;
 static FILE *dbgf;
 static list *current_log_list;
+static char *log_time_format, *log_hostname;
 static char *current_syslog_name; /* NULL -> syslog closed */
 
 
-#ifdef USE_PTHREADS
-
-#include <pthread.h>
-
-static pthread_mutex_t log_mutex;
+static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
 static inline void log_lock(void) { pthread_mutex_lock(&log_mutex); }
 static inline void log_unlock(void) { pthread_mutex_unlock(&log_mutex); }
 
 static pthread_t main_thread;
-void main_thread_init(void) { main_thread = pthread_self(); }
-static int main_thread_self(void) { return pthread_equal(pthread_self(), main_thread); }
-
-#else
-
-static inline void log_lock(void) {  }
-static inline void log_unlock(void) {  }
-void main_thread_init(void) { }
-static int main_thread_self(void) { return 1; }
-
-#endif
+static bool main_thread_ready;
+void main_thread_init(void) { main_thread = pthread_self(); main_thread_ready = true; }
+static int main_thread_self(void) { return !main_thread_ready || pthread_equal(pthread_self(), main_thread); }
 
 
 #ifdef HAVE_SYSLOG_H
@@ -90,53 +80,256 @@ static char *class_names[L_MAX] = {
   "BUG"
 };
 
-static inline off_t
-log_size(struct log_config *l)
+#define LOG_QUEUE_SIZE (1024 * 1024)
+#define LOG_QUEUE_RESERVE (64 * 1024)
+
+struct log_sink {
+  node n;
+  FILE *file;
+  char *filename, *backup, *syslog_name;
+  off_t pos, limit;
+  uint refs;
+  bool owned;
+  bool failed;
+};
+
+struct log_record {
+  node n;
+  struct log_sink *sink;
+  size_t charge;
+  int class;
+  char text[];
+};
+
+static pthread_mutex_t writer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t writer_wake = PTHREAD_COND_INITIALIZER;
+static list STATIC_LIST_INIT(writer_records);
+static list STATIC_LIST_INIT(writer_retired);
+static size_t writer_bytes;
+static uint writer_sinks;
+static u64 writer_dropped;
+static bool writer_started;
+static struct log_sink debug_sink;
+
+static void
+log_sink_release(struct log_sink *s)
 {
-  struct stat st;
-  return (!fstat(rf_fileno(l->rf), &st) && S_ISREG(st.st_mode)) ? st.st_size : 0;
+  if (!--s->refs)
+  {
+    add_tail(&writer_retired, &s->n);
+    pthread_cond_signal(&writer_wake);
+  }
 }
 
 static void
-log_close(struct log_config *l)
+log_sink_retire(struct log_sink *s)
 {
-  rfree(l->rf);
+  pthread_mutex_lock(&writer_lock);
+  log_sink_release(s);
+  pthread_mutex_unlock(&writer_lock);
+}
+
+#ifdef HAVE_SYSLOG_H
+static void
+log_syslog_switch(const char *name)
+{
+  if (!bstrcmp(current_syslog_name, name))
+    return;
+
+  if (current_syslog_name)
+  {
+    closelog();
+    xfree(current_syslog_name);
+    current_syslog_name = NULL;
+  }
+
+  if (name)
+  {
+    current_syslog_name = xstrdup(name);
+    openlog(current_syslog_name, LOG_CONS | LOG_NDELAY, LOG_DAEMON);
+  }
+}
+#endif
+
+static bool
+log_write_record(struct log_record *r)
+{
+  struct log_sink *s = r->sink;
+
+#ifdef HAVE_SYSLOG_H
+  if (s->syslog_name)
+  {
+    log_syslog_switch(s->syslog_name);
+    syslog(syslog_priorities[r->class], "%s", r->text);
+    return true;
+  }
+#endif
+
+  if (s->failed)
+    return false;
+
+  if (!s->file && s->filename)
+    s->file = fopen(s->filename, "a");
+
+  if (!s->file)
+    return false;
+
+  size_t len = strlen(r->text);
+  if (s->limit)
+  {
+    if (s->pos < 0)
+    {
+      struct stat st;
+      s->pos = (!fstat(fileno(s->file), &st) && S_ISREG(st.st_mode)) ? st.st_size : 0;
+    }
+
+    if (s->pos + (off_t) len > s->limit)
+    {
+      fclose(s->file);
+      s->file = NULL;
+      if ((rename(s->filename, s->backup) < 0) && (unlink(s->filename) < 0))
+      {
+        s->failed = true;
+        return false;
+      }
+      s->file = fopen(s->filename, "a");
+      if (!s->file)
+        return false;
+      s->pos = 0;
+    }
+    s->pos += len;
+  }
+
+  if (fwrite(r->text, 1, len, s->file) == len && !fflush(s->file))
+    return true;
+
+  clearerr(s->file);
+  return false;
+}
+
+static void *
+log_writer_main(void *unused UNUSED)
+{
+  pthread_mutex_lock(&writer_lock);
+  for (;;)
+  {
+    if (!EMPTY_LIST(writer_retired))
+    {
+      struct log_sink *s = HEAD(writer_retired);
+      rem_node(&s->n);
+      pthread_mutex_unlock(&writer_lock);
+      if (s->owned && s->file)
+        fclose(s->file);
+      xfree(s->filename);
+      xfree(s->backup);
+      xfree(s->syslog_name);
+      xfree(s);
+      pthread_mutex_lock(&writer_lock);
+      writer_sinks--;
+    }
+    else if (!EMPTY_LIST(writer_records))
+    {
+      struct log_record *record = HEAD(writer_records);
+      rem_node(&record->n);
+      pthread_mutex_unlock(&writer_lock);
+      bool written = log_write_record(record);
+      pthread_mutex_lock(&writer_lock);
+      writer_dropped += !written;
+      writer_bytes -= record->charge;
+      log_sink_release(record->sink);
+      xfree(record);
+    }
+    else
+      pthread_cond_wait(&writer_wake, &writer_lock);
+  }
+
+  return NULL;
+}
+
+void
+log_writer_start(void)
+{
+  sigset_t all, previous;
+  sigfillset(&all);
+  pthread_sigmask(SIG_BLOCK, &all, &previous);
+  pthread_t thread;
+  int error = pthread_create(&thread, NULL, log_writer_main, NULL);
+  pthread_sigmask(SIG_SETMASK, &previous, NULL);
+  if (error)
+    die("Cannot start log writer: %M", error);
+
+  debug_sink = (struct log_sink) { .file = dbgf, .refs = 1 };
+  writer_started = true;
+  pthread_detach(thread);
+}
+
+bool
+log_writer_pending(void)
+{
+  pthread_mutex_lock(&writer_lock);
+  bool pending = writer_bytes != 0;
+  pthread_mutex_unlock(&writer_lock);
+  return pending;
+}
+
+u64
+log_writer_dropped(void)
+{
+  pthread_mutex_lock(&writer_lock);
+  u64 dropped = writer_dropped;
+  pthread_mutex_unlock(&writer_lock);
+  return dropped;
+}
+
+static void
+log_enqueue(struct log_sink *s, int class, const char *text)
+{
+  size_t limit = (class >= L_WARN[0]) ? LOG_QUEUE_SIZE : LOG_QUEUE_SIZE - LOG_QUEUE_RESERVE;
+  size_t len = strlen(text) + 1;
+  size_t charge = sizeof(struct log_record) + len;
+
+  pthread_mutex_lock(&writer_lock);
+  if (!s || writer_bytes + charge > limit)
+    writer_dropped++;
+  else
+  {
+    struct log_record *r = xmalloc(charge);
+    *r = (struct log_record) { .sink = s, .charge = charge, .class = class };
+    memcpy(r->text, text, len);
+    s->refs++;
+    writer_bytes += charge;
+    add_tail(&writer_records, &r->n);
+    pthread_cond_signal(&writer_wake);
+  }
+  pthread_mutex_unlock(&writer_lock);
+}
+
+static void
+log_attach(struct log_config *l, const char *syslog_name)
+{
+  pthread_mutex_lock(&writer_lock);
+  bool available = writer_sinks < 1024;
+  if (available)
+    writer_sinks++;
+  else
+    writer_dropped++;
+  pthread_mutex_unlock(&writer_lock);
+  if (!available)
+    return;
+
+  struct log_sink *s = xmalloc(sizeof(*s));
+  *s = (struct log_sink) {
+    .file = l->rf ? rf_take_file(l->rf) : l->fh,
+    .owned = !!l->rf || !!l->filename,
+    .filename = l->filename ? xstrdup(l->filename) : NULL,
+    .backup = l->backup ? xstrdup(l->backup) : NULL,
+    .syslog_name = syslog_name ? xstrdup(syslog_name) : NULL,
+    .limit = l->limit,
+    .pos = -1,
+    .refs = 1,
+  };
   l->rf = NULL;
-  l->fh = NULL;
-}
-
-static int
-log_open(struct log_config *l)
-{
-  l->rf = rf_open(config->pool, l->filename, "a");
-  if (!l->rf)
-  {
-    /* Well, we cannot do much in case of error as log is closed */
-    l->mask = 0;
-    return -1;
-  }
-
-  l->fh = rf_file(l->rf);
-  l->pos = log_size(l);
-
-  return 0;
-}
-
-static int
-log_rotate(struct log_config *l)
-{
-  log_close(l);
-
-  /* If we cannot rename the logfile, we at least try to delete it
-     in order to continue logging and not exceeding logfile size */
-  if ((rename(l->filename, l->backup) < 0) &&
-      (unlink(l->filename) < 0))
-  {
-    l->mask = 0;
-    return -1;
-  }
-
-  return log_open(l);
+  l->sink = s;
 }
 
 static void
@@ -165,6 +358,8 @@ log_open_udp(struct log_config *l, ip_addr addr)
   log_lock();
   l->rf = rf;
   l->fh = rf_file(rf);
+  if (writer_started)
+    log_attach(l, NULL);
   log_unlock();
 
   sk->fd = -1;
@@ -182,6 +377,17 @@ log_hostname_resolved(void *data, ip_addr addr, const char *error)
     log(L_WARN "Cannot resolve UDP log hostname '%s': %s", l->host, error);
   else
     log_open_udp(l, addr);
+}
+
+static btime
+log_real_time(void)
+{
+  if (main_thread_self())
+    return current_real_time();
+
+  struct timeloop clock = {};
+  times_update_real_time(&clock);
+  return clock.real_time;
 }
 
 /**
@@ -207,58 +413,56 @@ log_commit(int class, buffer *buf)
 
   log_lock();
   WALK_LIST(l, *current_log_list)
+  {
+    if (!(l->mask & (1 << class)) || (l->udp_flag && !l->fh))
+      continue;
+
+    if (!writer_started)
     {
-      if (!(l->mask & (1 << class)) || (l->udp_flag && !l->fh))
-	continue;
       if (l->fh)
-	{
-	  if (l->terminal_flag)
-	    fputs("bird: ", l->fh);
-	  else if (l->udp_flag)
-	    {
-	      int pri = LOG_DAEMON | syslog_priorities[class];
-	      char tbuf[TM_DATETIME_BUFFER_SIZE];
-	      const char *hostname = (config && config->hostname) ? config->hostname : "<none>";
-	      const char *fmt = "%b %d %T.%6f";
-	      if (!tm_format_real_time(tbuf, sizeof(tbuf), fmt, current_real_time()))
-		strcpy(tbuf, "<error>");
-
-	      /* Legacy RFC 3164 format, but with us precision */
-	      fprintf(l->fh, "<%d>%s %s %s: ", pri, tbuf, hostname, bird_name);
-	    }
-	  else
-	    {
-	      byte tbuf[TM_DATETIME_BUFFER_SIZE];
-	      const char *fmt = config ? config->tf_log.fmt1 : "%F %T.%3f";
-	      if (!tm_format_real_time(tbuf, sizeof(tbuf), fmt, current_real_time()))
-		strcpy(tbuf, "<error>");
-
-	      if (l->limit)
-	      {
-		off_t msg_len = strlen(tbuf) + strlen(class_names[class]) +
-		  (buf->pos - buf->start) + 5;
-
-		if (l->pos < 0)
-		  l->pos = log_size(l);
-
-		if (l->pos + msg_len > l->limit)
-		  if (log_rotate(l) < 0)
-		    continue;
-
-		l->pos += msg_len;
-	      }
-
-	      fprintf(l->fh, "%s <%s> ", tbuf, class_names[class]);
-	    }
-	  fputs(buf->start, l->fh);
-	  fputc('\n', l->fh);
-	  fflush(l->fh);
-	}
+      {
+        if (l->terminal_flag)
+          fputs("bird: ", l->fh);
+        fputs(buf->start, l->fh);
+        fputc('\n', l->fh);
+        fflush(l->fh);
+      }
 #ifdef HAVE_SYSLOG_H
       else
-	syslog(syslog_priorities[class], "%s", buf->start);
+        syslog(syslog_priorities[class], "%s", buf->start);
+#endif
+      continue;
+    }
+
+    char line[LOG_BUFFER_SIZE + TM_DATETIME_BUFFER_SIZE + 256];
+    if (l->udp_flag)
+    {
+#ifdef HAVE_SYSLOG_H
+      int pri = LOG_DAEMON | syslog_priorities[class];
+      char tbuf[TM_DATETIME_BUFFER_SIZE];
+      const char *hostname = log_hostname ?: "<none>";
+      if (!tm_format_real_time(tbuf, sizeof(tbuf), "%b %d %T.%6f", log_real_time()))
+        strcpy(tbuf, "<error>");
+      bsnprintf(line, sizeof(line), "<%d>%s %.100s %.80s: %s\n", pri, tbuf, hostname, bird_name, buf->start);
+#else
+      bsnprintf(line, sizeof(line), "%s\n", buf->start);
 #endif
     }
+    else if (l->terminal_flag)
+      bsnprintf(line, sizeof(line), "bird: %s\n", buf->start);
+    else if (l->filename || l->fh)
+    {
+      byte tbuf[TM_DATETIME_BUFFER_SIZE];
+      const char *fmt = log_time_format ?: "%F %T.%3f";
+      if (!tm_format_real_time(tbuf, sizeof(tbuf), fmt, log_real_time()))
+        strcpy(tbuf, "<error>");
+      bsnprintf(line, sizeof(line), "%s <%s> %s\n", tbuf, class_names[class], buf->start);
+    }
+    else
+      bsnprintf(line, sizeof(line), "%s", buf->start);
+
+    log_enqueue(l->sink, class, line);
+  }
   log_unlock();
 
   /* cli_echo is not thread-safe, so call it just from the main thread */
@@ -378,7 +582,10 @@ debug(const char *msg, ...)
       if (bvsnprintf(buf, MAX_DEBUG_BUFSIZE, msg, args) < 0)
 	bug("Extremely long debug output, split it.");
 
-      fputs(buf, dbgf);
+      if (writer_started)
+        log_enqueue(&debug_sink, L_DEBUG[0], buf);
+      else
+        fputs(buf, dbgf);
     }
   va_end(args);
 }
@@ -449,56 +656,45 @@ log_switch(int initial, list *logs, const char *new_syslog_name)
 {
   struct log_config *l;
 
-  /* We should not manipulate with log list when other threads may use it */
   log_lock();
-
-  if (!logs || EMPTY_LIST(*logs))
-    logs = default_log_list(initial, &new_syslog_name);
-
-  /* Close the logs to avoid pinning them on disk when deleted */
   if (current_log_list)
     WALK_LIST(l, *current_log_list)
     {
-      if (l->filename && l->rf)
-	log_close(l);
+      if (l->sink)
+      {
+        log_sink_retire(l->sink);
+        l->sink = NULL;
+        if (l->filename || l->udp_flag)
+          l->fh = NULL;
+      }
 
       rfree(l->resolve_req);
       l->resolve_req = NULL;
     }
 
-  /* Reopen the logs, needed for 'configure undo' */
-  if (logs)
+  if (!logs || EMPTY_LIST(*logs))
+    logs = default_log_list(initial, &new_syslog_name);
+
+  if (writer_started)
     WALK_LIST(l, *logs)
-      if (l->filename && !l->rf)
-	log_open(l);
-
-  current_log_list = logs;
-
+    {
+      if (!l->udp_flag || l->rf)
+        log_attach(l, (l->filename || l->fh) ? NULL : new_syslog_name);
+    }
 #ifdef HAVE_SYSLOG_H
-  if (!bstrcmp(current_syslog_name, new_syslog_name))
-    goto done;
-
-  if (current_syslog_name)
-  {
-    closelog();
-    xfree(current_syslog_name);
-    current_syslog_name = NULL;
-  }
-
-  if (new_syslog_name)
-  {
-    current_syslog_name = xstrdup(new_syslog_name);
-    openlog(current_syslog_name, LOG_CONS | LOG_NDELAY, LOG_DAEMON);
-  }
-
+  else
+    log_syslog_switch(new_syslog_name);
 #endif
 
-done:
-  /* Logs exchange done, let the threads log as before */
+  xfree(log_time_format);
+  xfree(log_hostname);
+  log_time_format = config && config->tf_log.fmt1 ? xstrdup(config->tf_log.fmt1) : NULL;
+  log_hostname = config && config->hostname ? xstrdup(config->hostname) : NULL;
+  current_log_list = logs;
   log_unlock();
 
   WALK_LIST(l, *logs)
-    if (l->udp_flag && !l->rf)
+    if (l->udp_flag && !l->rf && !l->sink)
     {
       if (!l->host)
 	log_open_udp(l, l->ip);

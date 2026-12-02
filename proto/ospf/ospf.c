@@ -328,30 +328,68 @@ ospf_start(struct proto *P)
   return PS_UP;
 }
 
+struct ospf_dump_cursor {
+  node *iface, *neighbor;
+};
+
+static void
+ospf_dump_remove(void *data, const void *object)
+{
+  struct ospf_dump_cursor *cursor = data;
+  if (cursor->iface == object)
+  {
+    cursor->iface = cursor->iface->next;
+    cursor->neighbor = NULL;
+  }
+  else if (cursor->neighbor == object)
+    cursor->neighbor = cursor->neighbor->next;
+}
+
 static void
 ospf_dump(struct proto *P, struct dump_request *dreq)
 {
   struct ospf_proto *p = (struct ospf_proto *) P;
-
-  RDUMP("Area number: %d\n", p->areano);
-
-  LIST_WALK(p->iface_list, ifa)
+  struct ospf_dump_cursor *cursor = dreq->cursor;
+  if (!cursor)
   {
-    RDUMP("Interface: %s\n", ifa->ifname);
-    RDUMP("state: %u\n", ifa->state);
-    RDUMP("DR:  %R\n", ifa->drid);
-    RDUMP("BDR: %R\n", ifa->bdrid);
-    LIST_WALK(ifa->neigh_list, n)
-    {
-      RDUMP("  neighbor %R in state %u\n", n->rid, n->state);
-    }
+    RDUMP("Area number: %d\n", p->areano);
+    cursor = dreq->cursor = mb_allocz(&root_pool, sizeof(*cursor));
+    dreq->free_cursor = mb_free;
+    cursor->iface = HEAD(p->iface_list.list);
   }
 
-  /*
-  RDUMP("LSA graph dump start:");
-  ospf_top_dump(p->gr, p);
-  RDUMP("LSA graph dump finished");
-  */
+  while (NODE_VALID(cursor->iface))
+  {
+    struct ospf_iface *ifa = NODE_OUT(p->iface_list, cursor->iface);
+    if (!cursor->neighbor)
+    {
+      if (dump_yield(dreq, current_time_now()))
+	return;
+
+      RDUMP("Interface: %s\n", ifa->ifname);
+      RDUMP("state: %u\n", ifa->state);
+      RDUMP("DR:  %R\n", ifa->drid);
+      RDUMP("BDR: %R\n", ifa->bdrid);
+      cursor->neighbor = HEAD(ifa->neigh_list.list);
+    }
+
+    while (NODE_VALID(cursor->neighbor))
+    {
+      if (dump_yield(dreq, current_time_now()))
+	return;
+
+      struct ospf_neighbor *n = NODE_OUT(ifa->neigh_list, cursor->neighbor);
+      cursor->neighbor = cursor->neighbor->next;
+      RDUMP("  neighbor %R in state %u\n", n->rid, n->state);
+    }
+
+    cursor->iface = cursor->iface->next;
+    cursor->neighbor = NULL;
+  }
+
+  mb_free(cursor);
+  dreq->cursor = NULL;
+  dreq->free_cursor = NULL;
 }
 
 static struct proto *
@@ -1508,6 +1546,7 @@ struct protocol proto_ospf = {
   .config_size =	sizeof(struct ospf_config),
   .init =		ospf_init,
   .dump =		ospf_dump,
+  .dump_remove =	ospf_dump_remove,
   .start =		ospf_start,
   .shutdown =		ospf_shutdown,
   .reconfigure =	ospf_reconfigure,

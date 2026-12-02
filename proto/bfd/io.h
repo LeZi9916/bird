@@ -23,12 +23,11 @@ void sk_stop(sock *s);
 struct birdloop *birdloop_new(void);
 void birdloop_start(struct birdloop *loop);
 void birdloop_stop(struct birdloop *loop);
+bool birdloop_join(struct birdloop *loop, pool *p, void (*hook)(void *), void *data);
 void birdloop_free(struct birdloop *loop);
-
-void birdloop_enter(struct birdloop *loop);
-void birdloop_leave(struct birdloop *loop);
-void birdloop_mask_wakeups(struct birdloop *loop);
-void birdloop_unmask_wakeups(struct birdloop *loop);
+void birdloop_set_work(struct birdloop *loop, void (*init)(void *), bool (*work)(void *),
+		       void (*cleanup)(void *), void *data);
+void birdloop_wake(struct birdloop *loop);
 
 
 #endif /* _BIRD_BFD_IO_H_ */

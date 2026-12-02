@@ -15,11 +15,11 @@ CF_DEFINES
 #define OSPF_CFG ((struct ospf_config *) this_proto)
 #define OSPF_PATT ((struct ospf_iface_patt *) this_ipatt)
 
-static struct ospf_area_config *this_area;
-static struct nbma_node *this_nbma;
-static MEMBER_TYPE(struct ospf_area_config, net_list) *this_nets;
-static struct area_net_config *this_pref;
-static struct ospf_stubnet_config *this_stubnet;
+CF_LOCAL(struct ospf_area_config *, this_area)
+CF_LOCAL(struct nbma_node *, this_nbma)
+CF_LOCAL([[MEMBER_TYPE(struct ospf_area_config, net_list)]] *, this_nets)
+CF_LOCAL(struct area_net_config *, this_pref)
+CF_LOCAL(struct ospf_stubnet_config *, this_stubnet)
 
 static inline int ospf_cfg_is_v2(void) { return OSPF_CFG->ospf2; }
 static inline int ospf_cfg_is_v3(void) { return ! OSPF_CFG->ospf2; }

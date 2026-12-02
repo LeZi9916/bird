@@ -28,22 +28,8 @@
  * timer for session timeout). These sessions are allocated from @session_slab
  * and are accessible by two hash tables, @session_hash_id (by session ID) and
  * @session_hash_ip (by IP addresses of neighbors and associated interfaces).
- * Slab and both hashes are in the main protocol structure &bfd_proto. The
- * protocol logic related to BFD sessions is implemented in internal functions
- * bfd_session_*(), which are expected to be called from the context of BFD
- * thread, and external functions bfd_add_session(), bfd_remove_session() and
- * bfd_reconfigure_session(), which form an interface to the BFD core for the
- * rest and are expected to be called from the context of main thread.
- *
- * Each BFD session has an associated BFD interface, represented by structure
- * &bfd_iface. A BFD interface contains a socket used for TX (the one for RX is
- * shared in &bfd_proto), an interface configuration and reference counter.
- * Compared to interface structures of other protocols, these structures are not
- * created and removed based on interface notification events, but according to
- * the needs of BFD sessions. When a new session is created, it requests a
- * proper BFD interface by function bfd_get_iface(), which either finds an
- * existing one in &iface_list (from &bfd_proto) or allocates a new one. When a
- * session is removed, an associated iface is discharged by bfd_free_iface().
+ * The BFD thread owns these hashes, interfaces, timers, and sockets. The
+ * main loop only owns client requests and their most recently published view.
  *
  * BFD requests are the external API for the other protocols. When a protocol
  * wants a BFD session, it calls bfd_request_session(), which creates a
@@ -63,35 +49,9 @@
  * handled by BFD protocol like it is a BFD client -- when a BFD neighbor is
  * ready, the protocol just creates a BFD request like any other protocol.
  *
- * The protocol uses a new generic event loop (structure &birdloop) from |io.c|,
- * which supports sockets, timers and events like the main loop. A birdloop is
- * associated with a thread (field @thread) in which event hooks are executed.
- * Most functions for setting event sources (like sk_start() or tm_start()) must
- * be called from the context of that thread. Birdloop allows to temporarily
- * acquire the context of that thread for the main thread by calling
- * birdloop_enter() and then birdloop_leave(), which also ensures mutual
- * exclusion with all event hooks. Note that resources associated with a
- * birdloop (like timers) should be attached to the independent resource pool,
- * detached from the main resource tree.
- *
- * There are two kinds of interaction between the BFD core (running in the BFD
- * thread) and the rest of BFD (running in the main thread). The first kind are
- * configuration calls from main thread to the BFD thread (like bfd_add_session()).
- * These calls are synchronous and use birdloop_enter() mechanism for mutual
- * exclusion. The second kind is a notification about session changes from the
- * BFD thread to the main thread. This is done in an asynchronous way, sesions
- * with pending notifications are linked (in the BFD thread) to @notify_list in
- * &bfd_proto, and then bfd_notify_hook() in the main thread is activated using
- * bfd_notify_kick() and a pipe. The hook then processes scheduled sessions and
- * calls hooks from associated BFD requests. This @notify_list (and state fields
- * in structure &bfd_session) is protected by a spinlock in &bfd_proto and
- * functions bfd_lock_sessions() / bfd_unlock_sessions().
- *
- * There are few data races (accessing @p->p.debug from TRACE() from the BFD
- * thread and accessing some some private fields of %bfd_session from
- * bfd_show_sessions() from the main thread, but these are harmless (i hope).
- *
- * TODO: document functions and access restrictions for fields in BFD structures.
+ * Commands and status snapshots cross the two loops through per-client
+ * single-slot mailboxes. The producers queue clients rather than individual
+ * updates, so a slow consumer sees the latest command or snapshot.
  *
  * Supported standards:
  * - RFC 5880 - main BFD standard
@@ -101,6 +61,7 @@
  */
 
 #include "bfd.h"
+#include <stdlib.h>
 
 
 #define HASH_ID_KEY(n)		n->loc_id
@@ -112,6 +73,54 @@
 #define HASH_IP_NEXT(n)		n->next_ip
 #define HASH_IP_EQ(a1,n1,a2,n2)	ipa_equal(a1, a2) && n1 == n2
 #define HASH_IP_FN(a,n)		ipa_hash(a) ^ u32_hash(n)
+
+struct bfd_view {
+  btime last_state_change, tx_expires, hold_expires;
+  u64 failure_count;
+  u32 loc_id, rem_id, des_min_tx_int, req_min_rx_int, rem_min_tx_int, rem_min_rx_int;
+  u32 tx_csn, rx_csn;
+  u8 loc_state, rem_state, loc_diag, rem_diag, detect_mult, rem_detect_mult;
+  u8 auth_type, demand_mode, rem_demand_mode, rx_csn_known;
+  u8 failure_diag;
+};
+
+struct bfd_command {
+  pool *options;
+  struct bfd_session_config config;
+  u64 generation;
+  bool remove;
+};
+
+struct bfd_sample {
+  struct bfd_view view;
+  u64 generation;
+  bool removed;
+};
+
+struct bfd_client {
+  node n;
+  struct bfd_client *next_hash;
+  struct bfd_client *command_next, *sample_next;
+  _Atomic(struct bfd_command *) command;
+  _Atomic(struct bfd_sample *) sample;
+  struct bfd_proto *proto;
+  ip_addr addr, local;
+  struct iface *iface;
+  uint ifindex;
+  MEMBER_TYPE(struct iface, name) ifname;
+  list requests;
+  u64 generation;
+  struct bfd_view view;
+
+  /* Used only by the BFD thread. */
+  struct bfd_session *worker;
+  u64 worker_generation;
+};
+
+#define HASH_CLIENT_KEY(n)	n->addr, n->ifindex
+#define HASH_CLIENT_NEXT(n)	n->next_hash
+#define HASH_CLIENT_EQ(a,i,b,j)	(ipa_equal(a,b) && (i) == (j))
+#define HASH_CLIENT_FN(a,i)	(ipa_hash(a) ^ u32_hash(i))
 
 static list STATIC_LIST_INIT(bfd_proto_list);
 static list STATIC_LIST_INIT(bfd_wait_list);
@@ -156,9 +165,11 @@ bfd_auth_name(u8 id)
 }
 
 static void bfd_session_set_min_tx(struct bfd_session *s, u32 val);
-static struct bfd_iface *bfd_get_iface(struct bfd_proto *p, ip_addr local, struct iface *iface);
+static struct bfd_iface *bfd_get_iface(struct bfd_client *c);
 static void bfd_free_iface(struct bfd_iface *ifa);
 static inline void bfd_notify_kick(struct bfd_proto *p);
+static void bfd_publish(struct bfd_session *s, bool force);
+static void bfd_queue_command(struct bfd_client *client);
 
 
 /*
@@ -184,32 +195,29 @@ bfd_session_update_state(struct bfd_session *s, uint state, uint diag)
 {
   struct bfd_proto *p = s->ifa->bfd;
   uint old_state = s->loc_state;
-  int notify;
 
   if (state == old_state)
     return;
 
-  TRACE(D_EVENTS, "Session to %I changed state from %s to %s",
+  BFD_TRACE(D_EVENTS, "Session to %I changed state from %s to %s",
 	s->addr, bfd_state_names[old_state], bfd_state_names[state]);
 
-  bfd_lock_sessions(p);
   s->loc_state = state;
   s->loc_diag = diag;
   s->last_state_change = current_time();
-
-  notify = !NODE_VALID(&s->n);
-  if (notify)
-    add_tail(&p->notify_list, &s->n);
-  bfd_unlock_sessions(p);
 
   if (state == BFD_STATE_UP)
     bfd_session_set_min_tx(s, s->cf.min_tx_int);
 
   if (old_state == BFD_STATE_UP)
+  {
     bfd_session_set_min_tx(s, s->cf.idle_tx_int);
-
-  if (notify)
-    bfd_notify_kick(p);
+    if ((state == BFD_STATE_DOWN) && (s->rem_state != BFD_STATE_ADMIN_DOWN))
+    {
+      s->failure_count++;
+      s->failure_diag = diag;
+    }
+  }
 }
 
 static void
@@ -352,6 +360,8 @@ bfd_session_process_ctl(struct bfd_session *s, u8 flags, u32 old_tx_int, u32 old
 
   if (flags & BFD_FLAG_POLL)
     bfd_send_ctl(s->ifa->bfd, s, 1);
+
+  bfd_publish(s, next_state != 0);
 }
 
 static void
@@ -359,7 +369,7 @@ bfd_session_timeout(struct bfd_session *s)
 {
   struct bfd_proto *p = s->ifa->bfd;
 
-  TRACE(D_EVENTS, "Session to %I expired", s->addr);
+  BFD_TRACE(D_EVENTS, "Session to %I expired", s->addr);
 
   s->rem_state = BFD_STATE_DOWN;
   s->rem_id = 0;
@@ -375,6 +385,7 @@ bfd_session_timeout(struct bfd_session *s)
   bfd_session_update_state(s, BFD_STATE_DOWN, BFD_DIAG_TIMEOUT);
 
   bfd_session_control_tx_timer(s, 1);
+  bfd_publish(s, true);
 }
 
 static void
@@ -436,6 +447,7 @@ bfd_tx_timer_hook(timer *t)
 
   s->last_tx = current_time();
   bfd_send_ctl(s->ifa->bfd, s, 0);
+  bfd_publish(s, false);
 }
 
 static void
@@ -456,22 +468,25 @@ bfd_get_free_id(struct bfd_proto *p)
 }
 
 static struct bfd_session *
-bfd_add_session(struct bfd_proto *p, ip_addr addr, ip_addr local, struct iface *iface, struct bfd_options *opts)
+bfd_add_session(struct bfd_client *c, struct bfd_command *cmd)
 {
-  birdloop_enter(p->loop);
-
-  struct bfd_iface *ifa = bfd_get_iface(p, local, iface);
+  struct bfd_proto *p = c->proto;
+  struct bfd_iface *ifa = bfd_get_iface(c);
 
   struct bfd_session *s = sl_allocz(p->session_slab);
-  s->addr = addr;
+  s->addr = c->addr;
+  s->client = c;
   s->ifa = ifa;
-  s->ifindex = iface ? iface->index : 0;
+  s->ifindex = c->ifindex;
   s->loc_id = bfd_get_free_id(p);
 
   HASH_INSERT(p->session_hash_id, HASH_ID, s);
   HASH_INSERT(p->session_hash_ip, HASH_IP, s);
 
-  s->cf = bfd_merge_options(ifa->cf, opts);
+  s->cf = cmd->config;
+  s->options_pool = cmd->options;
+  rmove(s->options_pool, p->tpool);
+  cmd->options = NULL;
 
   /* Initialization of state variables - see RFC 5880 6.8.1 */
   s->loc_state = BFD_STATE_DOWN;
@@ -488,96 +503,150 @@ bfd_add_session(struct bfd_proto *p, ip_addr addr, ip_addr local, struct iface *
   bfd_session_update_tx_interval(s);
   bfd_session_control_tx_timer(s, 1);
 
-  init_list(&s->request_list);
   s->last_state_change = current_time();
 
-  TRACE(D_EVENTS, "Session to %I added", s->addr);
-
-  birdloop_leave(p->loop);
+  BFD_TRACE(D_EVENTS, "Session to %I added", s->addr);
 
   return s;
 }
 
-/*
-static void
-bfd_open_session(struct bfd_proto *p, struct bfd_session *s, ip_addr local, struct iface *ifa)
-{
-  birdloop_enter(p->loop);
-
-  s->opened = 1;
-
-  bfd_session_control_tx_timer(s);
-
-  birdloop_leave(p->loop);
-}
-
-static void
-bfd_close_session(struct bfd_proto *p, struct bfd_session *s)
-{
-  birdloop_enter(p->loop);
-
-  s->opened = 0;
-
-  bfd_session_update_state(s, BFD_STATE_DOWN, BFD_DIAG_PATH_DOWN);
-  bfd_session_control_tx_timer(s);
-
-  birdloop_leave(p->loop);
-}
-*/
-
 static void
 bfd_remove_session(struct bfd_proto *p, struct bfd_session *s)
 {
-  ip_addr ip = s->addr;
-
-  /* Caller should ensure that request list is empty */
-
-  birdloop_enter(p->loop);
-
-  /* Remove session from notify list if scheduled for notification */
-  /* No need for bfd_lock_sessions(), we are already protected by birdloop_enter() */
-  if (NODE_VALID(&s->n))
-    rem_node(&s->n);
-
+  BFD_TRACE(D_EVENTS, "Session to %I removed", s->addr);
   bfd_free_iface(s->ifa);
-
   rfree(s->tx_timer);
   rfree(s->hold_timer);
-
+  rfree(s->options_pool);
   HASH_REMOVE(p->session_hash_id, HASH_ID, s);
   HASH_REMOVE(p->session_hash_ip, HASH_IP, s);
-
   sl_free(s);
-
-  TRACE(D_EVENTS, "Session to %I removed", ip);
-
-  birdloop_leave(p->loop);
 }
 
 static void
-bfd_reconfigure_session(struct bfd_proto *p, struct bfd_session *s)
+bfd_reconfigure_session(struct bfd_session *s, struct bfd_command *cmd)
 {
-  if (EMPTY_LIST(s->request_list))
-    return;
-
-  birdloop_enter(p->loop);
-
-  struct bfd_request *req = SKIP_BACK(struct bfd_request, n, NODE HEAD(s->request_list));
-  s->cf = bfd_merge_options(s->ifa->cf, &req->opts);
+  struct bfd_proto *p = s->ifa->bfd;
+  rfree(s->options_pool);
+  s->cf = cmd->config;
+  s->options_pool = cmd->options;
+  rmove(s->options_pool, p->tpool);
+  cmd->options = NULL;
 
   u32 tx = (s->loc_state == BFD_STATE_UP) ? s->cf.min_tx_int : s->cf.idle_tx_int;
   bfd_session_set_min_tx(s, tx);
   bfd_session_set_min_rx(s, s->cf.min_rx_int);
   s->detect_mult = s->cf.multiplier;
   s->passive = s->cf.passive;
-
   bfd_session_control_tx_timer(s, 0);
-
-  birdloop_leave(p->loop);
-
-  TRACE(D_EVENTS, "Session to %I reconfigured", s->addr);
+  BFD_TRACE(D_EVENTS, "Session to %I reconfigured", s->addr);
 }
 
+static void
+bfd_report(struct bfd_client *c, struct bfd_sample *sample)
+{
+  struct bfd_sample *old = atomic_exchange(&c->sample, sample);
+  if (old)
+    xfree(old);
+  else
+  {
+    struct bfd_proto *p = c->proto;
+    struct bfd_client *head = atomic_load(&p->samples);
+    do
+      c->sample_next = head;
+    while (!atomic_compare_exchange_weak(&p->samples, &head, c));
+    bfd_notify_kick(p);
+  }
+}
+
+static void
+bfd_publish(struct bfd_session *s, bool force)
+{
+  btime now = current_time();
+  if (!force && now < s->last_report + 100 MS)
+    return;
+  s->last_report = now;
+
+  struct bfd_sample *sample = xmalloc(sizeof(*sample));
+  *sample = (struct bfd_sample) {
+    .generation = s->client->worker_generation,
+    .view = {
+      .last_state_change = s->last_state_change,
+      .tx_expires = s->tx_timer->expires, .hold_expires = s->hold_timer->expires,
+      .loc_id = s->loc_id, .rem_id = s->rem_id, .des_min_tx_int = s->des_min_tx_int,
+      .req_min_rx_int = s->req_min_rx_int, .rem_min_tx_int = s->rem_min_tx_int,
+      .rem_min_rx_int = s->rem_min_rx_int, .tx_csn = s->tx_csn, .rx_csn = s->rx_csn,
+      .loc_state = s->loc_state, .rem_state = s->rem_state, .loc_diag = s->loc_diag,
+      .rem_diag = s->rem_diag, .detect_mult = s->detect_mult, .rem_detect_mult = s->rem_detect_mult,
+      .auth_type = s->cf.auth_type, .demand_mode = s->demand_mode,
+      .rem_demand_mode = s->rem_demand_mode, .rx_csn_known = s->rx_csn_known,
+      .failure_count = s->failure_count, .failure_diag = s->failure_diag,
+    },
+  };
+  bfd_report(s->client, sample);
+}
+
+static void
+bfd_command_free(struct bfd_command *cmd)
+{
+  if (cmd)
+  {
+    rfree(cmd->options);
+    xfree(cmd);
+  }
+}
+
+static bool
+bfd_apply_commands(void *data)
+{
+  struct bfd_proto *p = data;
+  if (!p->work_pending)
+  {
+    struct bfd_client *c = atomic_exchange(&p->commands, NULL);
+    while (c)
+    {
+      struct bfd_client *next = c->command_next;
+      c->command_next = p->work_pending;
+      p->work_pending = c;
+      c = next;
+    }
+  }
+
+  btime deadline = current_time_now() + 5 MS;
+  for (uint count = 0; p->work_pending && count < 256; count++)
+  {
+    struct bfd_client *c = p->work_pending;
+    p->work_pending = c->command_next;
+    struct bfd_command *cmd = atomic_exchange(&c->command, NULL);
+    c->worker_generation = cmd->generation;
+
+    if (cmd->remove)
+    {
+      if (c->worker)
+      {
+        bfd_remove_session(p, c->worker);
+        c->worker = NULL;
+      }
+      struct bfd_sample *sample = xmalloc(sizeof(*sample));
+      *sample = (struct bfd_sample) { .generation = cmd->generation, .removed = true };
+      bfd_report(c, sample);
+    }
+    else
+    {
+      if (c->worker)
+        bfd_reconfigure_session(c->worker, cmd);
+      else
+        c->worker = bfd_add_session(c, cmd);
+      bfd_publish(c->worker, true);
+    }
+
+    bfd_command_free(cmd);
+    if (current_time_now() >= deadline)
+      break;
+  }
+
+  return p->work_pending || atomic_load(&p->commands);
+}
 
 /*
  *	BFD interfaces
@@ -601,28 +670,28 @@ bfd_find_iface_config(struct bfd_config *cf, struct iface *iface)
 }
 
 static struct bfd_iface *
-bfd_get_iface(struct bfd_proto *p, ip_addr local, struct iface *iface)
+bfd_get_iface(struct bfd_client *c)
 {
+  struct bfd_proto *p = c->proto;
   struct bfd_iface *ifa;
 
   WALK_LIST(ifa, p->iface_list)
-    if (ipa_equal(ifa->local, local) && (ifa->iface == iface))
+    if (ipa_equal(ifa->local, c->local) && (ifa->iface.index == c->ifindex) &&
+        !strcmp(ifa->iface.name, c->ifname))
       return ifa->uc++, ifa;
 
-  struct bfd_config *cf = (struct bfd_config *) (p->p.cf);
-  struct bfd_iface_config *ic = bfd_find_iface_config(cf, iface);
-
   ifa = mb_allocz(p->tpool, sizeof(struct bfd_iface));
-  ifa->local = local;
-  ifa->iface = iface;
-  ifa->cf = ic;
+  ifa->local = c->local;
+  ifa->iface.index = c->ifindex;
+  memcpy(ifa->iface.name, c->ifname, sizeof(ifa->iface.name));
   ifa->bfd = p;
 
-  ifa->sk = bfd_open_tx_sk(p, local, iface);
+  struct iface *iface = c->ifname[0] ? &ifa->iface : NULL;
+  ifa->sk = bfd_open_tx_sk(p, c->local, iface);
   ifa->uc = 1;
 
-  if (cf->strict_bind)
-    ifa->rx = bfd_open_rx_sk_bound(p, local, iface);
+  if (p->strict_bind)
+    ifa->rx = bfd_open_rx_sk_bound(p, c->local, iface);
 
   add_tail(&p->iface_list, &ifa->n);
 
@@ -651,29 +720,6 @@ bfd_free_iface(struct bfd_iface *ifa)
   mb_free(ifa);
 }
 
-static void
-bfd_reconfigure_iface(struct bfd_proto *p, struct bfd_iface *ifa, struct bfd_config *nc)
-{
-  struct bfd_iface_config *new = bfd_find_iface_config(nc, ifa->iface);
-  struct bfd_iface_config *old = ifa->cf;
-
-  /* Any configuration change should trigger bfd_reconfigure_session() */
-  ifa->changed =
-    (new->min_rx_int != old->min_rx_int) ||
-    (new->min_tx_int != old->min_tx_int) ||
-    (new->idle_tx_int != old->idle_tx_int) ||
-    (new->multiplier != old->multiplier) ||
-    (new->passive != old->passive) ||
-    (new->auth_type != old->auth_type) ||
-    (new->passwords != old->passwords);
-
-  /* This should be probably changed to not access ifa->cf from the BFD thread */
-  birdloop_enter(p->loop);
-  ifa->cf = new;
-  birdloop_leave(p->loop);
-}
-
-
 /*
  *	BFD requests
  */
@@ -695,10 +741,75 @@ bfd_request_notify(struct bfd_request *req, u8 state, u8 remote, u8 diag)
     req->hook(req);
 }
 
+static void
+bfd_notify_requests(struct bfd_client *c, u8 state, u8 remote, u8 diag)
+{
+  /* Hooks can release other requests, including the next one to notify. */
+  list pending;
+  init_list(&pending);
+  node *n;
+  WALK_LIST(n, c->requests)
+  {
+    struct bfd_request *req = SKIP_BACK(struct bfd_request, n, n);
+    add_tail(&pending, &req->notify_node);
+  }
+
+  WALK_LIST_FIRST(n, pending)
+  {
+    struct bfd_request *req = SKIP_BACK(struct bfd_request, notify_node, n);
+    rem_node(n);
+    bfd_request_notify(req, state, remote, diag);
+  }
+}
+
+static void
+bfd_queue_command(struct bfd_client *c)
+{
+  struct bfd_proto *p = c->proto;
+  struct bfd_command *cmd = xmalloc(sizeof(*cmd));
+  *cmd = (struct bfd_command) { .generation = ++c->generation, .remove = EMPTY_LIST(c->requests) };
+  if (!cmd->remove)
+  {
+    struct bfd_request *req = SKIP_BACK(struct bfd_request, n, (node *) HEAD(c->requests));
+    cmd->options = rp_new(NULL, "BFD session options");
+    cmd->config = bfd_merge_options(bfd_find_iface_config(p->desired_config, c->iface), &req->opts);
+    if (cmd->config.passwords)
+    {
+      list *passwords = mb_alloc(cmd->options, sizeof(*passwords));
+      init_list(passwords);
+      struct password_item *item;
+      WALK_LIST(item, *cmd->config.passwords)
+      {
+        struct password_item *copy = mb_alloc(cmd->options, sizeof(*copy));
+        *copy = *item;
+        copy->n = (node) {};
+        char *key = mb_alloc(cmd->options, (size_t) item->length + 1);
+        memcpy(key, item->password, item->length);
+        key[item->length] = 0;
+        copy->password = key;
+        add_tail(passwords, &copy->n);
+      }
+      cmd->config.passwords = passwords;
+    }
+  }
+
+  struct bfd_command *old = atomic_exchange(&c->command, cmd);
+  if (old)
+    bfd_command_free(old);
+  else
+  {
+    struct bfd_client *head = atomic_load(&p->commands);
+    do
+      c->command_next = head;
+    while (!atomic_compare_exchange_weak(&p->commands, &head, c));
+    birdloop_wake(p->loop);
+  }
+}
+
 static int
 bfd_add_request(struct bfd_proto *p, struct bfd_request *req)
 {
-  struct bfd_config *cf = (struct bfd_config *) (p->p.cf);
+  struct bfd_config *cf = p->desired_config;
 
   if (p->p.vrf_set && (p->p.vrf != req->vrf))
     return 0;
@@ -710,24 +821,38 @@ bfd_add_request(struct bfd_proto *p, struct bfd_request *req)
     return 0;
 
   uint ifindex = req->iface ? req->iface->index : 0;
-  struct bfd_session *s = bfd_find_session_by_addr(p, req->addr, ifindex);
-  u8 loc_state, rem_state, diag;
+  struct bfd_client *c = HASH_FIND(p->clients, HASH_CLIENT, req->addr, ifindex);
+  if (!c)
+  {
+    c = mb_allocz(p->p.pool, sizeof(*c));
+    c->proto = p;
+    c->addr = req->addr;
+    c->local = req->local;
+    c->iface = req->iface;
+    c->ifindex = ifindex;
+    if (req->iface)
+      memcpy(c->ifname, req->iface->name, sizeof(c->ifname));
 
-  if (!s)
-    s = bfd_add_session(p, req->addr, req->local, req->iface, &req->opts);
+    c->view = (struct bfd_view) {
+      .loc_state = BFD_STATE_DOWN, .rem_state = BFD_STATE_DOWN,
+      .last_state_change = current_time(),
+    };
+    init_list(&c->requests);
+    atomic_init(&c->command, NULL);
+    atomic_init(&c->sample, NULL);
+    HASH_INSERT(p->clients, HASH_CLIENT, c);
+    add_tail(&p->all_clients, &c->n);
+  }
 
+  bool first = EMPTY_LIST(c->requests);
   rem_node(&req->n);
-  add_tail(&s->request_list, &req->n);
-  req->session = s;
+  add_tail(&c->requests, &req->n);
+  req->session = c;
 
-  bfd_lock_sessions(p);
-  loc_state = s->loc_state;
-  rem_state = s->rem_state;
-  diag = s->loc_diag;
-  bfd_unlock_sessions(p);
+  if (first)
+    bfd_queue_command(c);
 
-  bfd_request_notify(req, loc_state, rem_state, diag);
-
+  bfd_request_notify(req, c->view.loc_state, c->view.rem_state, c->view.loc_diag);
   return 1;
 }
 
@@ -749,24 +874,33 @@ bfd_submit_request(struct bfd_request *req)
 static void
 bfd_take_requests(struct bfd_proto *p)
 {
-  node *n, *nn;
+  list pending;
+  init_list(&pending);
+  add_tail_list(&pending, &bfd_wait_list);
+  init_list(&bfd_wait_list);
 
-  WALK_LIST_DELSAFE(n, nn, bfd_wait_list)
-    bfd_add_request(p, SKIP_BACK(struct bfd_request, n, n));
+  node *n;
+  WALK_LIST_FIRST(n, pending)
+    if (!bfd_add_request(p, SKIP_BACK(struct bfd_request, n, n)))
+    {
+      rem_node(n);
+      add_tail(&bfd_wait_list, n);
+    }
 }
 
 static void
 bfd_drop_requests(struct bfd_proto *p)
 {
+  struct bfd_client *c;
   node *n;
 
-  HASH_WALK(p->session_hash_id, next_id, s)
+  WALK_LIST(c, p->all_clients)
   {
-    /* We assume that p is not in bfd_proto_list */
-    WALK_LIST_FIRST(n, s->request_list)
+    WALK_LIST_FIRST(n, c->requests)
       bfd_submit_request(SKIP_BACK(struct bfd_request, n, n));
+    bfd_command_free(atomic_exchange(&c->command, NULL));
+    xfree(atomic_exchange(&c->sample, NULL));
   }
-  HASH_WALK_END;
 }
 
 static const struct resclass bfd_request_class;
@@ -801,30 +935,34 @@ bfd_request_session(pool *p, ip_addr addr, ip_addr local,
 void
 bfd_update_request(struct bfd_request *req, const struct bfd_options *opts)
 {
-  struct bfd_session *s = req->session;
+  struct bfd_client *c = req->session;
 
   if (!memcmp(opts, &req->opts, sizeof(const struct bfd_options)))
     return;
 
   req->opts = *opts;
-
-  if (s)
-    bfd_reconfigure_session(s->ifa->bfd, s);
+  if (c && !c->proto->stopping && HEAD(c->requests) == &req->n)
+    bfd_queue_command(c);
 }
 
 static void
 bfd_request_free(resource *r)
 {
   struct bfd_request *req = (struct bfd_request *) r;
-  struct bfd_session *s = req->session;
-
+  struct bfd_client *c = req->session;
+  bool first = c && HEAD(c->requests) == &req->n;
   rem_node(&req->n);
+  if (NODE_VALID(&req->notify_node))
+    rem_node(&req->notify_node);
 
-  /* Remove the session if there is no request for it. Skip that if
-     inside notify hooks, will be handled by bfd_notify_hook() itself */
+  if (first && !c->proto->stopping)
+  {
+    /* A new request can now use a different local address or interface. */
+    if (EMPTY_LIST(c->requests))
+      HASH_REMOVE(c->proto->clients, HASH_CLIENT, c);
 
-  if (s && EMPTY_LIST(s->request_list) && !s->notify_running)
-    bfd_remove_session(s->ifa->bfd, s);
+    bfd_queue_command(c);
+  }
 }
 
 static void
@@ -853,7 +991,7 @@ bfd_neigh_notify(struct neighbor *nb)
   struct bfd_proto *p = (struct bfd_proto *) nb->proto;
   struct bfd_neighbor *n = nb->data;
 
-  if (!n)
+  if (!n || p->stopping)
     return;
 
   if ((nb->scope > 0) && !n->req)
@@ -964,38 +1102,54 @@ static int
 bfd_notify_hook(sock *sk, uint len UNUSED)
 {
   struct bfd_proto *p = sk->data;
-  struct bfd_session *s;
-  list tmp_list;
-  u8 loc_state, rem_state, diag;
-  node *n, *nn;
-
   pipe_drain(sk->fd);
 
-  bfd_lock_sessions(p);
-  init_list(&tmp_list);
-  add_tail_list(&tmp_list, &p->notify_list);
-  init_list(&p->notify_list);
-  bfd_unlock_sessions(p);
-
-  WALK_LIST_FIRST(s, tmp_list)
+  if (!p->notify_pending)
   {
-    bfd_lock_sessions(p);
-    rem_node(&s->n);
-    loc_state = s->loc_state;
-    rem_state = s->rem_state;
-    diag = s->loc_diag;
-    bfd_unlock_sessions(p);
-
-    s->notify_running = 1;
-    WALK_LIST_DELSAFE(n, nn, s->request_list)
-      bfd_request_notify(SKIP_BACK(struct bfd_request, n, n), loc_state, rem_state, diag);
-    s->notify_running = 0;
-
-    /* Remove the session if all requests were removed in notify hooks */
-    if (EMPTY_LIST(s->request_list))
-      bfd_remove_session(p, s);
+    struct bfd_client *c = atomic_exchange(&p->samples, NULL);
+    while (c)
+    {
+      struct bfd_client *next = c->sample_next;
+      c->sample_next = p->notify_pending;
+      p->notify_pending = c;
+      c = next;
+    }
   }
 
+  btime deadline = current_time_now() + 5 MS;
+  for (uint count = 0; p->notify_pending && count < 256; count++)
+  {
+    struct bfd_client *c = p->notify_pending;
+    p->notify_pending = c->sample_next;
+    struct bfd_sample *sample = atomic_exchange(&c->sample, NULL);
+    if (sample->removed)
+    {
+      ASSERT((sample->generation == c->generation) && EMPTY_LIST(c->requests));
+      rem_node(&c->n);
+      mb_free(c);
+    }
+    else if (sample->generation == c->generation)
+    {
+      u8 old_state = c->view.loc_state;
+      bool failed = (old_state == BFD_STATE_UP) &&
+        (sample->view.failure_count != c->view.failure_count);
+
+      c->view = sample->view;
+      /* A genuine failure can be followed by recovery in the same mailbox. */
+      if (failed)
+        bfd_notify_requests(c, BFD_STATE_DOWN, BFD_STATE_DOWN, c->view.failure_diag);
+
+      if ((failed ? BFD_STATE_DOWN : old_state) != c->view.loc_state)
+        bfd_notify_requests(c, c->view.loc_state, c->view.rem_state, c->view.loc_diag);
+    }
+
+    xfree(sample);
+    if (p->stopping || current_time_now() >= deadline)
+      break;
+  }
+
+  if (!p->stopping && (p->notify_pending || atomic_load(&p->samples)))
+    bfd_notify_kick(p);
   return 0;
 }
 
@@ -1051,11 +1205,43 @@ bfd_notify_init(struct bfd_proto *p)
 static struct proto *
 bfd_init(struct proto_config *c)
 {
-  struct proto *p = proto_new(c);
+  struct bfd_proto *p = proto_new(c);
 
-  p->neigh_notify = bfd_neigh_notify;
+  atomic_init(&p->worker_debug, p->p.debug);
+  p->p.neigh_notify = bfd_neigh_notify;
 
-  return p;
+  return &p->p;
+}
+
+void
+bfd_update_debug(struct proto *P)
+{
+  struct bfd_proto *p = (struct bfd_proto *) P;
+  atomic_store_explicit(&p->worker_debug, P->debug, memory_order_relaxed);
+}
+
+static void
+bfd_start_worker(void *data)
+{
+  struct bfd_proto *p = data;
+  if (p->strict_bind)
+    return;
+  if (p->accept_ipv4 && p->accept_direct)
+    bfd_open_rx_sk(p, 0, SK_IPV4);
+  if (p->accept_ipv4 && p->accept_multihop)
+    bfd_open_rx_sk(p, 1, SK_IPV4);
+  if (p->accept_ipv6 && p->accept_direct)
+    bfd_open_rx_sk(p, 0, SK_IPV6);
+  if (p->accept_ipv6 && p->accept_multihop)
+    bfd_open_rx_sk(p, 1, SK_IPV6);
+}
+
+static void
+bfd_cleanup_worker(void *data)
+{
+  struct bfd_proto *p = data;
+  rfree(p->tpool);
+  p->tpool = NULL;
 }
 
 static int
@@ -1065,38 +1251,41 @@ bfd_start(struct proto *P)
   struct bfd_config *cf = (struct bfd_config *) (P->cf);
 
   p->loop = birdloop_new();
+  p->desired_config = cf;
+  p->stopping = false;
   p->tpool = rp_new(NULL, "BFD thread root");
-  pthread_spin_init(&p->lock, PTHREAD_PROCESS_PRIVATE);
+  size_t name_len = strlen(P->name) + 1;
+  p->worker_name = memcpy(mb_alloc(p->tpool, name_len), P->name, name_len);
+  p->worker_vrf = NULL;
+  if (P->vrf)
+  {
+    p->worker_vrf = mb_allocz(p->tpool, sizeof(*p->worker_vrf));
+    memcpy(p->worker_vrf->name, P->vrf->name, sizeof(P->vrf->name));
+    p->worker_vrf->index = P->vrf->index;
+  }
+  bfd_update_debug(P);
+  p->strict_bind = cf->strict_bind;
+  p->zero_udp6_checksum_rx = cf->zero_udp6_checksum_rx;
+  p->accept_ipv4 = cf->accept_ipv4;
+  p->accept_ipv6 = cf->accept_ipv6;
+  p->accept_direct = cf->accept_direct;
+  p->accept_multihop = cf->accept_multihop;
+  p->work_pending = p->notify_pending = NULL;
+  atomic_init(&p->commands, NULL);
+  atomic_init(&p->samples, NULL);
+  HASH_INIT(p->clients, P->pool, 8);
+  init_list(&p->all_clients);
+  birdloop_set_work(p->loop, bfd_start_worker, bfd_apply_commands, bfd_cleanup_worker, p);
 
-  p->session_slab = sl_new(P->pool, sizeof(struct bfd_session));
-  HASH_INIT(p->session_hash_id, P->pool, 8);
-  HASH_INIT(p->session_hash_ip, P->pool, 8);
+  p->session_slab = sl_new(p->tpool, sizeof(struct bfd_session));
+  HASH_INIT(p->session_hash_id, p->tpool, 8);
+  HASH_INIT(p->session_hash_ip, p->tpool, 8);
 
   init_list(&p->iface_list);
 
-  init_list(&p->notify_list);
   bfd_notify_init(p);
 
   add_tail(&bfd_proto_list, &p->bfd_node);
-
-  birdloop_enter(p->loop);
-
-  if (!cf->strict_bind)
-  {
-    if (cf->accept_ipv4 && cf->accept_direct)
-      p->rx4_1 = bfd_open_rx_sk(p, 0, SK_IPV4);
-
-    if (cf->accept_ipv4 && cf->accept_multihop)
-      p->rx4_m = bfd_open_rx_sk(p, 1, SK_IPV4);
-
-    if (cf->accept_ipv6 && cf->accept_direct)
-      p->rx6_1 = bfd_open_rx_sk(p, 0, SK_IPV6);
-
-    if (cf->accept_ipv6 && cf->accept_multihop)
-      p->rx6_m = bfd_open_rx_sk(p, 1, SK_IPV6);
-  }
-
-  birdloop_leave(p->loop);
 
   bfd_take_requests(p);
 
@@ -1110,15 +1299,12 @@ bfd_start(struct proto *P)
 }
 
 
-static int
-bfd_shutdown(struct proto *P)
+static void
+bfd_stopped(void *data)
 {
-  struct bfd_proto *p = (struct bfd_proto *) P;
+  struct bfd_proto *p = data;
+  struct proto *P = &p->p;
   struct bfd_config *cf = (struct bfd_config *) (P->cf);
-
-  rem_node(&p->bfd_node);
-
-  birdloop_stop(p->loop);
 
   struct bfd_neighbor *n;
   WALK_LIST(n, cf->neigh_list)
@@ -1126,23 +1312,43 @@ bfd_shutdown(struct proto *P)
 
   bfd_drop_requests(p);
 
-  /* FIXME: This is hack */
-  birdloop_enter(p->loop);
-  rfree(p->tpool);
-  birdloop_leave(p->loop);
-
   birdloop_free(p->loop);
 
-  return PS_DOWN;
+  proto_notify_state(P, PS_DOWN);
 }
 
+static void
+bfd_wait_for_stop(timer *t)
+{
+  struct bfd_proto *p = t->data;
+
+  if (!birdloop_join(p->loop, p->p.pool, bfd_stopped, p))
+    tm_start(t, 100 MS);
+}
+
+static int
+bfd_shutdown(struct proto *P)
+{
+  struct bfd_proto *p = (struct bfd_proto *) P;
+
+  rem_node(&p->bfd_node);
+  p->stopping = true;
+  p->notify_rs->rx_hook = NULL;
+  birdloop_stop(p->loop);
+
+  timer *retry = tm_new_init(P->pool, bfd_wait_for_stop, p, 0, 0);
+  bfd_wait_for_stop(retry);
+  return PS_STOP;
+}
 static int
 bfd_reconfigure(struct proto *P, struct proto_config *c)
 {
   struct bfd_proto *p = (struct bfd_proto *) P;
   struct bfd_config *old = (struct bfd_config *) (P->cf);
   struct bfd_config *new = (struct bfd_config *) c;
-  struct bfd_iface *ifa;
+
+  if (p->stopping)
+    return 0;
 
   /* TODO: Improve accept reconfiguration */
   if ((new->accept_ipv4 != old->accept_ipv4) ||
@@ -1153,21 +1359,13 @@ bfd_reconfigure(struct proto *P, struct proto_config *c)
       (new->zero_udp6_checksum_rx != old->zero_udp6_checksum_rx))
     return 0;
 
-  birdloop_mask_wakeups(p->loop);
-
-  WALK_LIST(ifa, p->iface_list)
-    bfd_reconfigure_iface(p, ifa, new);
-
-  HASH_WALK(p->session_hash_id, next_id, s)
-  {
-    if (s->ifa->changed)
-      bfd_reconfigure_session(p, s);
-  }
+  bfd_update_debug(P);
+  p->desired_config = new;
+  HASH_WALK(p->clients, next_hash, client)
+    bfd_queue_command(client);
   HASH_WALK_END;
 
   bfd_reconfigure_neighbors(p, new);
-
-  birdloop_unmask_wakeups(p->loop);
 
   return 1;
 }
@@ -1183,10 +1381,10 @@ bfd_copy_config(struct proto_config *dest, struct proto_config *src UNUSED)
   init_list(&d->neigh_list);
 }
 
-void
-bfd_show_session(struct bfd_session *s, int details)
+static void
+bfd_show_session(const struct bfd_client *c, int details)
 {
-  /* FIXME: this is thread-unsafe, but perhaps harmless */
+  const struct bfd_view *s = &c->view;
 
   u8 loc_state = s->loc_state;
   u8 rem_state = s->rem_state;
@@ -1195,10 +1393,10 @@ bfd_show_session(struct bfd_session *s, int details)
   uint loc_id = s->loc_id;
   uint rem_id = s->rem_id;
 
-  const char *ifname = (s->ifa && s->ifa->iface) ? s->ifa->iface->name : "---";
-  btime tx_int = s->last_tx ? MAX(s->des_min_tx_int, s->rem_min_rx_int) : 0;
+  const char *ifname = c->iface ? c->ifname : "---";
+  btime tx_int = s->tx_expires ? MAX(s->des_min_tx_int, s->rem_min_rx_int) : 0;
   btime timeout = (btime) MAX(s->req_min_rx_int, s->rem_min_tx_int) * s->rem_detect_mult;
-  u8 auth_type = s->cf.auth_type;
+  u8 auth_type = s->auth_type;
 
   loc_state = (loc_state < 4) ? loc_state : 0;
   rem_state = (rem_state < 4) ? rem_state : 0;
@@ -1210,14 +1408,14 @@ bfd_show_session(struct bfd_session *s, int details)
   if (!details)
   {
     cli_msg(-1020, "%-25I %-10s %-10s %-12s  %7t  %7t",
-	    s->addr, ifname, bfd_state_names[loc_state], tbuf, tx_int, timeout);
+	    c->addr, ifname, bfd_state_names[loc_state], tbuf, tx_int, timeout);
 
     return;
   }
 
-  cli_msg(-1020, "  %-21s %I", "Address:", s->addr);
+  cli_msg(-1020, "  %-21s %I", "Address:", c->addr);
   cli_msg(-1020, "  %-21s %s", "Interface:", ifname);
-  cli_msg(-1020, "  %-21s %s", "Session type:", s->ifa->iface ? "Direct" : "Multihop");
+  cli_msg(-1020, "  %-21s %s", "Session type:", c->iface ? "Direct" : "Multihop");
   cli_msg(-1020, "  %-21s %s", "Session state:", bfd_state_names[loc_state]);
   cli_msg(-1020, "  %-21s %s", "Remote state:", bfd_state_names[rem_state]);
   cli_msg(-1020, "  %-21s %s", "Last state change:", tbuf);
@@ -1226,11 +1424,11 @@ bfd_show_session(struct bfd_session *s, int details)
   cli_msg(-1020, "  %-21s %u", "Local discriminator:", loc_id);
   cli_msg(-1020, "  %-21s %u", "Remote discriminator:", rem_id);
 
-  if (tm_active(s->tx_timer))
-    cli_msg(-1020, "  %-21s %t / %t", "Transmit timer:", tm_remains(s->tx_timer), tx_int);
+  if (s->tx_expires)
+    cli_msg(-1020, "  %-21s %t / %t", "Transmit timer:", MAX(s->tx_expires - current_time(), 0), tx_int);
 
-  if (tm_active(s->hold_timer))
-    cli_msg(-1020, "  %-21s %t / %t", "Detect timer:", tm_remains(s->hold_timer), timeout);
+  if (s->hold_expires)
+    cli_msg(-1020, "  %-21s %t / %t", "Detect timer:", MAX(s->hold_expires - current_time(), 0), timeout);
 
   cli_msg(-1020, "  Local parameters:");
   cli_msg(-1020, "    %-19s %t", "Min TX interval:", (btime) s->des_min_tx_int);
@@ -1274,21 +1472,24 @@ bfd_show_sessions(struct proto *P, struct bfd_show_sessions_cmd *args)
     cli_msg(-1020, "%-25s %-10s %-10s %-12s  %8s %8s",
 	  "IP address", "Interface", "State", "Since", "Interval", "Timeout");
 
-  HASH_WALK(p->session_hash_id, next_id, s)
+  HASH_WALK(p->clients, next_hash, c)
   {
-    if (args->address.type && !ipa_in_netX(s->addr, &args->address))
+    if (EMPTY_LIST(c->requests))
       continue;
 
-    if (args->iface && (s->ifa->iface != args->iface))
+    if (args->address.type && !ipa_in_netX(c->addr, &args->address))
       continue;
 
-    if (ipa_is_ip4(s->addr) ? args->ipv6 :  args->ipv4)
+    if (args->iface && (c->iface != args->iface))
       continue;
 
-    if (s->ifa->iface ? args->multihop : args->direct)
+    if (ipa_is_ip4(c->addr) ? args->ipv6 :  args->ipv4)
       continue;
 
-    bfd_show_session(s, args->verbose);
+    if (c->iface ? args->multihop : args->direct)
+      continue;
+
+    bfd_show_session(c, args->verbose);
   }
   HASH_WALK_END;
 }

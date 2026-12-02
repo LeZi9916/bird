@@ -16,7 +16,7 @@ CF_HDR
 
 CF_DEFINES
 
-struct flow_builder *this_flow;
+CF_LOCAL(struct flow_builder *, this_flow)
 
 
 CF_DECLS
@@ -180,7 +180,7 @@ flow6_opts:
 flow_builder_init:
 {
   if (this_flow == NULL)
-    this_flow = flow_builder_init(config_pool);	  /* FIXME: This should be allocated from tmp in future */
+    this_flow = flow_builder_init(new_config->pool);
   else
     flow_builder_clear(this_flow);
 };

@@ -13,9 +13,11 @@ CF_HDR
 CF_DEFINES
 
 #define STATIC_CFG ((struct static_config *) this_proto)
-static struct static_route *this_srt, *this_snh;
-static struct f_inst *this_srt_cmds, *this_srt_last_cmd;
-static uint this_srt_aspa_max;
+CF_LOCAL(struct static_route *, this_srt)
+CF_LOCAL(struct static_route *, this_snh)
+CF_LOCAL(struct f_inst *, this_srt_cmds)
+CF_LOCAL(struct f_inst *, this_srt_last_cmd)
+CF_LOCAL(uint, this_srt_aspa_max)
 
 static struct static_route *
 static_nexthop_new(void)

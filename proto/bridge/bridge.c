@@ -40,8 +40,9 @@
 #include "bridge.h"
 
 static struct kbr_vlan * kbr_find_vlan(struct kbr_proto *p, uint ifi, uint vid);
-static void kbr_prune_vlans0(struct kbr_proto *p);
-static void kbr_prune_vlans1(struct kbr_proto *p);
+static bool kbr_prune_vlans(struct kbr_proto *p, bool remove);
+static void kbr_started(struct kbr_proto *p);
+static bool kbr_check_iface(struct kbr_proto *p, const struct iface *i);
 
 
 /*
@@ -190,8 +191,17 @@ kbr_got_fdb(struct kbr_proto *p, const net_addr *n, rte *e, int src, bool scan, 
     if (tunnel)
       goto skip;
 
-    if (e) e->attrs->pref = c->preference;
+    bool announce = e != NULL;
+    if (announce)
+      e->attrs->pref = c->preference;
     rte_update2(c, n, e, p->p.main_source);
+    if (announce && (scan || p->pruning))
+    {
+      net *network = net_find(c->table, n);
+      for (rte *r = network ? network->routes : NULL; r; r = r->next)
+        if (r->sender == c)
+          bmap_set(&p->learned_seen, r->id);
+    }
     return;
   }
 
@@ -239,6 +249,8 @@ kbr_got_fdb(struct kbr_proto *p, const net_addr *n, rte *e, int src, bool scan, 
   /* Mark route as seen */
   bmap_set(&p->seen_map[tunnel], new->id);
 
+  /* Remember the observed destination before a possible replacement. */
+  kbr_remember_fdb(p, n, e, tunnel);
   /* TODO: There also may be changes in route eattrs, we ignore that for now */
   if (!bmap_test(&p->sync_map[tunnel], new->id) || !kbr_same_dest(e, new, tunnel))
     goto update;
@@ -314,67 +326,143 @@ kbr_prune_fdb(struct kbr_proto *p, struct channel *c, const net_addr *n, rte *e)
 }
 
 static void
-kbr_prune_fdbs(struct kbr_proto *p)
+kbr_prune_fdbs(void *data)
 {
+  struct kbr_proto *p = data;
   struct channel *c = p->p.main_channel;
   struct rtable *t = c->table;
+  btime deadline = current_time_now() + 5 MS;
+  uint count = 0;
 
-  /* Should not happen */
-  if (!p->ready)
-    return;
+  if (p->pruning_vlans)
+    goto vlans;
 
-  TRACE(D_EVENTS, "Prunning bridge table");
-
-  FIB_WALK(&t->fib, net, net)
+  FIB_ITERATE_START(&t->fib, &p->prune_iter, net, net)
   {
     const net_addr *n = net->n.addr;
-
-    if (mac_zero(net_mac_addr(n)))
+    if (!p->resume_net || !net_equal(n, (net_addr *) &p->prune_key))
     {
-      /* For BUM routes, handle all tunnel entries */
-      for (rte *rt = net->routes; rt; rt = rt->next)
-	if (rte_is_valid(rt))
-	  kbr_prune_fdb(p, c, n, rt);
+      p->prune_routes.route = net->routes;
+      p->prune_key = *(const net_addr_eth *) n;
+      p->resume_net = true;
+      count++;
     }
-    else
+
+    while (p->prune_routes.route)
     {
-      /* For regular routes, handle only the best route */
-      if (rte_is_valid(net->routes))
-	kbr_prune_fdb(p, c, n, net->routes);
+      if (p->pending_writes >= KRT_MAX_PENDING_WRITES || count >= 256 || current_time_now() >= deadline)
+      {
+        FIB_ITERATE_PUT(&p->prune_iter);
+        if (p->pending_writes < KRT_MAX_PENDING_WRITES)
+          ev_schedule_work(p->prune_event);
+        return;
+      }
+
+      rte *r = p->prune_routes.route;
+      p->prune_routes.route = r->next;
+      count++;
+      if ((r->sender == c) && !bmap_test(&p->learned_seen, r->id))
+      {
+        r->flags |= REF_DISCARD;
+        p->discard_learned = true;
+      }
+      if (p->prune_exports && (mac_zero(net_mac_addr(n)) || r == net->routes) && rte_is_valid(r))
+        kbr_prune_fdb(p, c, n, r);
+    }
+    p->resume_net = false;
+    if (count >= 256 || current_time_now() >= deadline)
+    {
+      FIB_ITERATE_PUT_NEXT(&p->prune_iter, &t->fib);
+      ev_schedule_work(p->prune_event);
+      return;
     }
   }
-  FIB_WALK_END;
+  FIB_ITERATE_END;
+
+  FIB_ITERATE_PUT_END(&p->prune_iter);
+  rte_reader_stop(&p->prune_routes);
+  if (p->discard_learned)
+    rt_schedule_prune(t);
+  p->vlan_cursor = p->vlans;
+  p->pruning_vlans = true;
+vlans:
+  if (p->prune_exports && !kbr_prune_vlans(p, true))
+  {
+    ev_schedule_work(p->prune_event);
+    return;
+  }
+  p->pruning_vlans = p->pruning = false;
+  if (!p->prune_exports)
+    return;
+
+  if (!p->synced)
+    TRACE(D_EVENTS, "Synced");
+  p->synced = true;
 }
 
 static void
 kbr_scan(timer *t)
 {
   struct kbr_proto *p = t->data;
-  struct channel *c = p->p.main_channel;
-
-  TRACE(D_EVENTS, "Scanning bridge table");
-
-  bmap_reset(&p->seen_map[0], 1024);
-  bmap_reset(&p->seen_map[1], 1024);
-
-  if (p->vlan_filtering)
+  if (p->p.proto_state == PS_START)
   {
-    kbr_do_vlan_scan(p);
-    kbr_prune_vlans0(p);
+    if (kbr_check_iface(p, p->bridge_dev))
+      kbr_started(p);
+    return;
+  }
+  if (p->scan || p->closing)
+    return;
+  if (p->pruning || p->pending_writes || !EMPTY_LIST(p->vlan_requests_pending))
+  {
+    tm_start(t, 100 MS);
+    return;
   }
 
-  rt_refresh_begin(c->table, c);
-  kbr_do_fdb_scan(p);
-  kbr_prune_fdbs(p);
-  rt_refresh_end(c->table, c);
+  p->vlan_round++;
 
-  if (p->vlan_filtering)
-    kbr_prune_vlans1(p);
+  TRACE(D_EVENTS, "Scanning bridge table");
+  kbr_do_scan(p);
+}
 
-  if (!p->synced)
-    TRACE(D_EVENTS, "Synced");
+bool
+kbr_scan_vlan_ready(struct kbr_proto *p, bool first)
+{
+  if (first)
+  {
+    bmap_reset(&p->seen_map[0], 1024);
+    bmap_reset(&p->seen_map[1], 1024);
+    bmap_reset(&p->learned_seen, 1024);
+    p->vlan_cursor = p->vlans;
+  }
 
-  p->synced = true;
+  return kbr_prune_vlans(p, false);
+}
+
+void
+kbr_scan_complete(struct kbr_proto *p, bool complete)
+{
+  if (!complete)
+  {
+    tm_start(p->scan_timer, 1 S);
+    return;
+  }
+
+  struct channel *c = p->p.main_channel;
+  p->prune_exports = p->ready;
+  p->discard_learned = false;
+
+  FIB_ITERATE_INIT(&p->prune_iter, &c->table->fib);
+  rte_reader_start(&p->prune_routes);
+  p->resume_net = false;
+  p->pruning = true;
+  ev_schedule_work(p->prune_event);
+}
+
+void
+kbr_write_progress(struct kbr_proto *p)
+{
+  if (p->pruning)
+    ev_schedule_work(p->prune_event);
 }
 
 static void
@@ -385,7 +473,11 @@ kbr_rt_notify(struct proto *P, struct channel *c, net *net, rte *new, rte *old)
 
   /* Before first scan we do not touch the routes */
   if (!p->synced)
+  {
+    if (p->pruning)
+      tm_start(p->scan_timer, 1 S);
     return;
+  }
 
   rte *r = (new ?: old);
   rte *new_gw = (new && ipa_nonzero(new->attrs->nh.gw)) ? new : NULL;
@@ -454,72 +546,6 @@ kbr_rt_notify(struct proto *P, struct channel *c, net *net, rte *new, rte *old)
 
   if (rt_free)
     rte_free(rt_free);
-}
-
-static inline int
-fdb_is_installed(struct channel *c, rte *r)
-{
-  return rte_is_valid(r) && bmap_test(&c->export_map, r->id);
-}
-
-static void
-kbr_flush_fdb(struct kbr_proto *p, const net_addr *n, rte *r)
-{
-  /*
-   * Stripped down version of kbr_rt_notify() with new == NULL. We cannot use
-   * the full one, because it contains hacks about finding the best route.
-   */
-
-#ifdef CONFIG_EVPN
-  if (p->vlan_filtering && (r->attrs->source == RTS_EVPN))
-  {
-    struct iface *i = r->attrs->nh.iface;
-    struct kbr_vlan *v = kbr_find_vlan(p, i->index, net_vlan_id(n));
-
-    if (!v || !v->active)
-      return;
-  }
-#endif
-
-  if (mac_nonzero(net_mac_addr(n)))
-  {
-    kbr_trace_out(p, n, NULL, r, 0);
-    kbr_replace_fdb(p, n, NULL, r, 0);
-  }
-
-  if (ipa_nonzero(r->attrs->nh.gw))
-  {
-    kbr_trace_out(p, n, NULL, r, 1);
-    kbr_replace_fdb(p, n, NULL, r, 1);
-  }
-}
-
-static void
-kbr_flush_fdbs(struct kbr_proto *p)
-{
-  struct channel *c = p->p.main_channel;
-
-  TRACE(D_EVENTS, "Flushing bridge routes");
-
-  FIB_WALK(&c->table->fib, net, net)
-  {
-    const net_addr *n = net->n.addr;
-
-    if (mac_zero(net_mac_addr(n)))
-    {
-      /* For BUM routes, flush all tunnel entries */
-      for (rte *rt = net->routes; rt; rt = rt->next)
-	if (fdb_is_installed(c, rt))
-	  kbr_flush_fdb(p, n, rt);
-    }
-    else
-    {
-      /* For regular routes, flush only the best route */
-      if (fdb_is_installed(c, net->routes))
-	kbr_flush_fdb(p, n, net->routes);
-    }
-  }
-  FIB_WALK_END;
 }
 
 
@@ -616,12 +642,12 @@ kbr_vlan_set_vni(struct kbr_proto *p, struct kbr_vlan *v, uint vni)
   if (v->vni_link && (v->vni == vni))
     return;
 
-  struct kbr_vlan *old = HASH_DELETE(p->vlan_vni_hash, VLAN_VNI, v->ifi, v->vni);
-  if (old)
-    old->vni_link = false;
-
   if (v->vni_link)
     HASH_REMOVE(p->vlan_vni_hash, VLAN_VNI, v);
+
+  struct kbr_vlan *old = HASH_DELETE(p->vlan_vni_hash, VLAN_VNI, v->ifi, vni);
+  if (old)
+    old->vni_link = false;
 
   v->vni = vni;
   v->vni_link = true;
@@ -652,9 +678,21 @@ kbr_get_vlan(struct kbr_proto *p, uint ifi, uint vid)
   v->ifi = ifi;
   v->vid = vid;
 
+  v->next_all = p->vlans;
+  p->vlans = v;
   HASH_INSERT2(p->vlan_hash, VLAN, p->p.pool, v);
 
   return v;
+}
+
+static void
+kbr_vlan_mark_round(struct kbr_proto *p, struct kbr_vlan *v)
+{
+  if (v->seen_round != p->vlan_round)
+  {
+    v->seen_round = p->vlan_round;
+    v->mark_vlan = v->mark_tunnel = false;
+  }
 }
 
 void
@@ -662,6 +700,7 @@ kbr_got_vlan(struct kbr_proto *p, struct iface *i, uint vid, uint flags)
 {
   struct kbr_vlan *v = kbr_get_vlan(p, i->index, vid);
 
+  kbr_vlan_mark_round(p, v);
   v->flags = flags;
   v->mark_vlan = true;
 }
@@ -671,6 +710,7 @@ kbr_got_vlan_tunnel(struct kbr_proto *p, struct iface *i, uint vid, uint vni, ui
 {
   struct kbr_vlan *v = kbr_get_vlan(p, i->index, vid);
 
+  kbr_vlan_mark_round(p, v);
   v->mark_tunnel = true;
   kbr_vlan_set_vni(p, v, vni);
 }
@@ -683,9 +723,9 @@ kbr_vlan_changed(struct kbr_proto *p)
 }
 
 static void
-kbr_vlan_req_update(struct kbr_proto *p, struct iface *i, uintptr_t owner, uint vid, uint vni)
+kbr_vlan_req_update(struct kbr_proto *p, uint ifindex, uintptr_t owner, uint vid, uint vni)
 {
-  struct kbr_vlan *v = kbr_get_vlan(p, i->index, vid);
+  struct kbr_vlan *v = kbr_get_vlan(p, ifindex, vid);
 
   if ((v->owner == owner) && (v->vni_req == vni))
     return;
@@ -695,13 +735,13 @@ kbr_vlan_req_update(struct kbr_proto *p, struct iface *i, uintptr_t owner, uint 
   kbr_vlan_changed(p);
 
   /* Register the interface as VLAN-managed */
-  kbr_get_vlan(p, i->index, 0);
+  kbr_get_vlan(p, ifindex, 0);
 }
 
 static void
-kbr_vlan_req_withdraw(struct kbr_proto *p, struct iface *i, uintptr_t owner, uint vid)
+kbr_vlan_req_withdraw(struct kbr_proto *p, uint ifindex, uintptr_t owner, uint vid)
 {
-  struct kbr_vlan *v = kbr_find_vlan(p, i->index, vid);
+  struct kbr_vlan *v = kbr_find_vlan(p, ifindex, vid);
 
   if (!v || (v->owner != owner))
     return;
@@ -711,106 +751,119 @@ kbr_vlan_req_withdraw(struct kbr_proto *p, struct iface *i, uintptr_t owner, uin
   kbr_vlan_changed(p);
 }
 
+struct kbr_vlan_request {
+  node n;
+  uint ifindex, count, pos;
+  bool update;
+  uintptr_t owner;
+  struct kbr_vlan *cursor;
+  struct vlan_req_data vlans[];
+};
+
 static void
-kbr_vlan_req_withdraw_all(struct kbr_proto *p, uintptr_t owner)
+kbr_vlan_requests_step(void *data)
 {
-  bool changed = false;
-
-  HASH_WALK(p->vlan_hash, next, v)
+  struct kbr_proto *p = data;
+  struct kbr_vlan_request *req;
+  btime deadline = current_time_now() + 5 MS;
+  uint count = 0;
+  WALK_LIST_FIRST(req, p->vlan_requests_pending)
   {
-    if (v->owner != owner)
+    if (count++ == 256 || current_time_now() >= deadline)
+    {
+      ev_schedule_work(p->vlan_event);
+      return;
+    }
+
+    if (!req->count && !req->update)
+    {
+      if (!req->pos)
+      {
+        req->cursor = p->vlans;
+        req->pos = 1;
+      }
+      if (req->cursor)
+      {
+        struct kbr_vlan *v = req->cursor;
+        req->cursor = v->next_all;
+        if (v->owner == req->owner)
+          kbr_vlan_req_withdraw(p, v->ifi, v->owner, v->vid);
+        continue;
+      }
+    }
+    else if (req->pos < req->count)
+    {
+      const struct vlan_req_data *v = &req->vlans[req->pos++];
+      if (req->update)
+        kbr_vlan_req_update(p, req->ifindex, req->owner, v->vid, v->vni);
+      else
+        kbr_vlan_req_withdraw(p, req->ifindex, req->owner, v->vid);
       continue;
+    }
 
-    v->vni_req = 0;
-    v->owner = 0;
-    changed = true;
+    rem_node(&req->n);
+    mb_free(req);
   }
-  HASH_WALK_END;
-
-  if (changed)
-    kbr_vlan_changed(p);
 }
 
 static void
 kbr_vlan_req_notify(ps_subscriber *sub, void *msg, uint len)
 {
-  ASSERT(len >= sizeof(struct vlan_request));
-
   struct kbr_proto *p = sub->data;
   struct vlan_request *req = msg;
+  if (p->closing)
+    return;
+  ASSERT_DIE(len >= sizeof(*req) && req->vlan_count >= 0 &&
+             (uint) req->vlan_count <= (len - sizeof(*req)) / sizeof(req->vlans[0]));
 
   TRACE(D_EVENTS, "VLAN %s received for %d VLANs on %s",
-	(req->update ? "request" : "withdraw"), (int) req->vlan_count, req->iface->name);
-
-  if (req->update)
-  {
-    for (int i = 0; i < req->vlan_count; i++)
-      kbr_vlan_req_update(p, req->iface, req->owner, req->vlans[i].vid, req->vlans[i].vni);
-  }
-  else if (req->vlan_count > 0)
-  {
-    for (int i = 0; i < req->vlan_count; i++)
-      kbr_vlan_req_withdraw(p, req->iface, req->owner, req->vlans[i].vid);
-  }
-  else
-    kbr_vlan_req_withdraw_all(p, req->owner);
+        req->update ? "request" : "withdraw", req->vlan_count, req->iface->name);
+  size_t bytes = req->vlan_count * sizeof(req->vlans[0]);
+  struct kbr_vlan_request *copy = mb_alloc(p->p.pool, sizeof(*copy) + bytes);
+  *copy = (struct kbr_vlan_request) { .ifindex = req->iface->index, .count = req->vlan_count,
+                                      .owner = req->owner, .update = req->update };
+  memcpy(copy->vlans, req->vlans, bytes);
+  add_tail(&p->vlan_requests_pending, &copy->n);
+  ev_schedule_work(p->vlan_event);
 }
 
-static void
-kbr_prune_vlans0(struct kbr_proto *p)
+static bool
+kbr_prune_vlans(struct kbr_proto *p, bool remove)
 {
-  if (!p->vlan_hash.data)
-    return;
-
-  HASH_WALK(p->vlan_hash, next, v)
+  btime deadline = current_time_now() + 5 MS;
+  for (uint count = 0; p->vlan_cursor; count++)
   {
-    if (v->owner && (!v->mark_vlan || !v->mark_tunnel || (v->vni_req != v->vni)))
+    if (count == 256 || current_time_now() >= deadline)
+      return false;
+    struct kbr_vlan *v = p->vlan_cursor;
+    p->vlan_cursor = v->next_all;
+    kbr_vlan_mark_round(p, v);
+    if (!remove)
     {
-      struct iface *ifa = if_find_by_index(v->ifi);
-      if (!ifa) continue;
-
-      TRACE(D_EVENTS, "%s VLAN %u VNI %u on %s",
-	    (!v->mark_vlan ? "Adding" : "Updating"), v->vid, v->vni, ifa->name);
-      kbr_update_vlan(ifa, v->vid, true, v->mark_vlan, true, v->mark_tunnel, v->vni_req, v->vni);
-      kbr_vlan_set_vni(p, v, v->vni_req);
+      v->active = v->owner && v->mark_vlan && v->mark_tunnel && (v->vni_req == v->vni);
+      if (v->owner && !v->active)
+      {
+        struct iface *ifa = if_find_by_index(v->ifi);
+        if (ifa)
+          kbr_update_vlan(p, ifa, v->vid, true, v->mark_vlan, true, v->mark_tunnel, v->vni_req, v->vni);
+      }
     }
-
-    v->active = !!v->owner;
-  }
-  HASH_WALK_END;
-}
-
-static void
-kbr_prune_vlans1(struct kbr_proto *p)
-{
-  if (!p->vlan_hash.data)
-    return;
-
-  HASH_WALK(p->vlan_hash, next, v)
-  {
-
-    if (!v->owner && (v->mark_vlan || v->mark_tunnel) && kbr_find_vlan(p, v->ifi, 0))
+    else if (!v->owner && (v->mark_vlan || v->mark_tunnel) && kbr_find_vlan(p, v->ifi, 0))
     {
       struct iface *ifa = if_find_by_index(v->ifi);
-      if (!ifa) continue;
-
-      TRACE(D_EVENTS, "Removing VLAN %u on %s", v->vid, ifa->name);
-      kbr_update_vlan(ifa, v->vid, false, v->mark_vlan, false, v->mark_tunnel, v->vni_req, v->vni);
+      if (ifa)
+        kbr_update_vlan(p, ifa, v->vid, false, v->mark_vlan, false, v->mark_tunnel, v->vni_req, v->vni);
+    }
+    if (!v->mark_tunnel && v->vni_link)
       kbr_vlan_unset_vni(p, v);
-    }
-
-    v->mark_vlan = false;
-    v->mark_tunnel = false;
   }
-  HASH_WALK_END;
+  return true;
 }
-
 
 /*
  *	Bridge protocol glue
  */
 
-static void kbr_started(struct kbr_proto *p);
 static int kbr_shutdown(struct proto *P);
 
 static bool
@@ -897,7 +950,16 @@ kbr_start(struct proto *P)
   p->vlan_sub = NULL;
 
   p->scan_timer = tm_new_init(p->p.pool, kbr_scan, p, cf->scan_time, 0);
+  init_list(&p->vlan_requests_pending);
+  p->vlan_event = ev_new_init(p->p.pool, kbr_vlan_requests_step, p);
+  p->vlans = p->vlan_cursor = NULL;
+  p->pruning_vlans = false;
+  p->prune_event = ev_new_init(p->p.pool, kbr_prune_fdbs, p);
+  p->closing = false;
+  p->flush_retry = false;
+  init_list(&p->stop_writes);
 
+  bmap_init(&p->learned_seen, p->p.pool, 1024);
   bmap_init(&p->sync_map[0], p->p.pool, 1024);
   bmap_init(&p->sync_map[1], p->p.pool, 1024);
   bmap_init(&p->seen_map[0], p->p.pool, 1024);
@@ -915,7 +977,10 @@ kbr_start(struct proto *P)
 static void
 kbr_started(struct kbr_proto *p)
 {
-  if (!kbr_sys_start(p))
+  int status = kbr_sys_start(p);
+  if (status < 0)
+    tm_start(p->scan_timer, 100 MS);
+  if (status <= 0)
     return;
 
   proto_notify_state(&p->p, PS_UP);
@@ -932,16 +997,26 @@ kbr_shutdown(struct proto *P UNUSED)
 {
   struct kbr_proto *p = (void *) P;
 
-  if (p->synced)
-    kbr_flush_fdbs(p);
+  if (p->p.proto_state != PS_UP)
+    return PS_DOWN;
 
+  tm_stop(p->scan_timer);
+  if (p->pruning)
+  {
+    ev_postpone(p->prune_event);
+    if (!p->pruning_vlans)
+      rte_reader_stop(&p->prune_routes);
+    FIB_ITERATE_UNLINK(&p->prune_iter, &p->p.main_channel->table->fib);
+    p->pruning = false;
+  }
+
+  p->closing = true;
+  ev_postpone(p->vlan_event);
   p->ready = false;
   p->synced = false;
 
-  if (p->p.proto_state == PS_UP)
-    kbr_sys_shutdown(p);
-
-  return PS_DOWN;
+  kbr_sys_begin_shutdown(p);
+  return PS_STOP;
 }
 
 static int

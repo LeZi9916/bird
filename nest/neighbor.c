@@ -58,6 +58,7 @@
 #define NEIGH_HASH_OFFSET 24
 
 static slab *neigh_slab;
+static struct dump_list_cursor *neigh_dumps;
 static list neigh_hash_table[NEIGH_HASH_SIZE], sticky_neigh_list;
 
 static inline uint
@@ -296,13 +297,27 @@ neigh_dump(struct dump_request *dreq, neighbor *n)
 void
 neigh_dump_all(struct dump_request *dreq)
 {
-  neighbor *n;
-  int i;
+  struct dump_list_cursor *cursor = dreq->cursor;
+  if (!cursor)
+  {
+    RDUMP("Known neighbors:\n");
+    cursor = dump_list_start(dreq, &neigh_dumps, &neigh_hash_table[0]);
+  }
 
-  RDUMP("Known neighbors:\n");
-  for(i=0; i<NEIGH_HASH_SIZE; i++)
-    WALK_LIST(n, neigh_hash_table[i])
-      neigh_dump(dreq, n);
+  for (;;)
+  {
+    node *n;
+    while ((n = dump_list_next(dreq, cursor)))
+      neigh_dump(dreq, SKIP_BACK(neighbor, n, n));
+
+    if (dreq->paused)
+      return;
+    if (++cursor->bucket == NEIGH_HASH_SIZE)
+      break;
+    cursor->next = HEAD(neigh_hash_table[cursor->bucket]);
+  }
+
+  dump_list_end(dreq);
   RDUMP("\n");
 }
 
@@ -344,6 +359,8 @@ neigh_down(neighbor *n)
 static inline void
 neigh_free(neighbor *n)
 {
+  if (neigh_dumps)
+    dump_list_removed(neigh_dumps, &n->n);
   rem_node(&n->n);
   rem_node(&n->if_n);
   sl_free(n);

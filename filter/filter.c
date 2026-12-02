@@ -26,11 +26,15 @@
 
 #undef LOCAL_DEBUG
 
+#include <errno.h>
+#include <stdlib.h>
+
 #include "nest/bird.h"
 #include "lib/lists.h"
 #include "lib/resource.h"
 #include "lib/socket.h"
 #include "lib/string.h"
+#include "lib/timer.h"
 #include "lib/unaligned.h"
 #include "lib/ip.h"
 #include "lib/net.h"
@@ -438,12 +442,15 @@ filter_same(const struct filter *new, const struct filter *old)
   return new->sym->flags & SYM_FLAG_SAME;
 }
 
+static u64 filter_dump_generation;
+
 /**
  * filter_commit - do filter comparisons on all the named functions and filters
  */
 void
 filter_commit(struct config *new, struct config *old)
 {
+  filter_dump_generation++;
   if (!old)
     return;
 
@@ -470,40 +477,126 @@ filter_commit(struct config *new, struct config *old)
     }
 }
 
-void filters_dump_all(struct dump_request *dreq)
+struct filters_dump_cursor {
+  u64 generation;
+  node *symbol;
+  struct proto_dump_state state;
+  struct f_dump_stack stack;
+  bool interrupted;
+};
+
+static void
+filters_dump_cancel_proto(struct proto_dump_state *state)
 {
-  struct symbol *sym;
-  WALK_LIST(sym, config->symbols) {
-    switch (sym->class) {
-      case SYM_FILTER:
-	RDUMP("Named filter %s:\n", sym->name);
-	f_dump_line(dreq, sym->filter->root, 1);
-	break;
-      case SYM_FUNCTION:
-	RDUMP("Function %s:\n", sym->name);
-	f_dump_line(dreq, sym->function, 1);
-	break;
-      case SYM_PROTO:
-	{
-	  RDUMP("Protocol %s:\n", sym->name);
-	  struct channel *c;
-	  WALK_LIST(c, sym->proto->proto->channels) {
-	    RDUMP(" Channel %s (%s) IMPORT", c->name, net_label[c->net_type]);
-	    if (c->in_filter == FILTER_ACCEPT)
-	      RDUMP(" ALL\n");
-	    else if (c->in_filter == FILTER_REJECT)
-	      RDUMP(" NONE\n");
-	    else if (c->in_filter == FILTER_UNDEF)
-	      RDUMP(" UNDEF\n");
-	    else if (c->in_filter->sym) {
-	      ASSERT(c->in_filter->sym->filter == c->in_filter);
-	      RDUMP(" named filter %s\n", c->in_filter->sym->name);
-	    } else {
-	      RDUMP("\n");
-	      f_dump_line(dreq, c->in_filter->root, 2);
-	    }
-	  }
-	}
+  struct filters_dump_cursor *cursor = SKIP_BACK(struct filters_dump_cursor, state, state);
+  cursor->interrupted = cursor->stack.count != 0;
+}
+
+static void
+filters_dump_free(void *data)
+{
+  struct filters_dump_cursor *cursor = data;
+  proto_dump_end(&cursor->state);
+  xfree(cursor->stack.frames);
+  xfree(cursor);
+}
+
+static void
+filters_dump_channel(struct dump_request *dreq, struct filters_dump_cursor *cursor)
+{
+  struct channel *c = SKIP_BACK(struct channel, n, cursor->state.channel);
+  cursor->state.channel = c->n.next;
+  const struct filter *f = c->in_filter;
+
+  RDUMP(" Channel %s (%s) IMPORT", c->name, net_label[c->net_type]);
+  if (f == FILTER_ACCEPT)
+    RDUMP(" ALL\n");
+  else if (f == FILTER_REJECT)
+    RDUMP(" NONE\n");
+  else if (f == FILTER_UNDEF)
+    RDUMP(" UNDEF\n");
+  else if (f->sym)
+  {
+    ASSERT(f->sym->filter == f);
+    RDUMP(" named filter %s\n", f->sym->name);
+  }
+  else
+  {
+    RDUMP("\n");
+    f_dump_line_start(&cursor->stack, f->root, 2);
+  }
+}
+
+void
+filters_dump_all(struct dump_request *dreq)
+{
+  struct filters_dump_cursor *cursor = dreq->cursor;
+  if (!cursor)
+  {
+    cursor = dreq->cursor = xmalloc(sizeof(*cursor));
+    *cursor = (struct filters_dump_cursor) {
+      .generation = filter_dump_generation,
+      .symbol = HEAD(config->symbols),
+      .state = { .cancel = filters_dump_cancel_proto },
+    };
+    dreq->free_cursor = filters_dump_free;
+  }
+
+  /* Saved filter lines borrow storage from their configurations. */
+  if (cursor->interrupted || (cursor->generation != filter_dump_generation))
+  {
+    dreq->error = EAGAIN;
+    return;
+  }
+
+  for (;;)
+  {
+    if (cursor->stack.count)
+    {
+      f_dump_line_step(dreq, &cursor->stack);
+      if (dreq->paused)
+	return;
+    }
+
+    if (cursor->state.proto)
+    {
+      if (NODE_VALID(cursor->state.channel))
+      {
+	if (dump_yield(dreq, current_time_now()))
+	  return;
+	filters_dump_channel(dreq, cursor);
+	continue;
+      }
+
+      proto_dump_end(&cursor->state);
+    }
+
+    if (!NODE_VALID(cursor->symbol))
+      break;
+    if (dump_yield(dreq, current_time_now()))
+      return;
+
+    struct symbol *sym = SKIP_BACK(struct symbol, n, cursor->symbol);
+    cursor->symbol = sym->n.next;
+    switch (sym->class)
+    {
+    case SYM_FILTER:
+      RDUMP("Named filter %s:\n", sym->name);
+      f_dump_line_start(&cursor->stack, sym->filter->root, 1);
+      break;
+    case SYM_FUNCTION:
+      RDUMP("Function %s:\n", sym->name);
+      f_dump_line_start(&cursor->stack, sym->function, 1);
+      break;
+    case SYM_PROTO:
+      RDUMP("Protocol %s:\n", sym->name);
+      if (sym->proto->proto)
+	proto_dump_start(&cursor->state, sym->proto->proto);
+      break;
     }
   }
+
+  filters_dump_free(cursor);
+  dreq->cursor = NULL;
+  dreq->free_cursor = NULL;
 }

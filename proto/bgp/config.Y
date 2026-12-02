@@ -15,8 +15,8 @@ CF_DEFINES
 #define BGP_CFG ((struct bgp_config *) this_proto)
 #define BGP_CC ((struct bgp_channel_config *) this_channel)
 
-static struct ao_config *this_ao_key;
-static struct ao_config **next_ao_key;
+CF_LOCAL(struct ao_config *, this_ao_key)
+CF_LOCAL(struct ao_config **, next_ao_key)
 
 CF_DECLS
 

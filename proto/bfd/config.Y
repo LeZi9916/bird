@@ -15,7 +15,7 @@ CF_DEFINES
 #define BFD_IFACE ((struct bfd_iface_config *) this_ipatt)
 #define BFD_NEIGHBOR this_bfd_neighbor
 
-static struct bfd_neighbor *this_bfd_neighbor;
+CF_LOCAL(struct bfd_neighbor *, this_bfd_neighbor)
 
 extern struct bfd_config *bfd_cf;
 

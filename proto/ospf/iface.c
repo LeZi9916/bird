@@ -316,6 +316,8 @@ ospf_iface_remove(struct ospf_iface *ifa)
       ifa->flood_queue[i]->ret_count--;
 
   ospf_iface_sm(ifa, ISM_DOWN);
+  if (p->p.dumps)
+    proto_dump_remove(&p->p, NODE_IN(p->iface_list, ifa));
   LIST_REMOVE(p->iface_list, ifa);
   rfree(ifa->pool);
 }

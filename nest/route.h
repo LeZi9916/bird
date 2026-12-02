@@ -340,7 +340,7 @@ void rt_refresh_begin(rtable *t, struct channel *c);
 void rt_refresh_end(rtable *t, struct channel *c);
 void rt_modify_stale(rtable *t, struct channel *c);
 void rt_schedule_prune(rtable *t);
-void rte_dump(struct dump_request *, rte *);
+void rte_dump(struct dump_request *, rte *, net *);
 void rte_free(rte *);
 rte *rt_export_paced(struct channel *, const net_addr *, rte **, linpool *);
 rte *rte_do_cow(rte *);
@@ -348,6 +348,13 @@ static inline rte * rte_cow(rte *r) { return (r->flags & REF_COW) ? rte_do_cow(r
 rte *rte_cow_rta(rte *r, linpool *lp);
 void rt_dump(struct dump_request *, rtable *);
 void rt_dump_all(struct dump_request *);
+struct rte_reader {
+  struct rte_reader *next;
+  rte *route;
+};
+void rte_reader_start(struct rte_reader *);
+void rte_reader_stop(struct rte_reader *);
+void rte_readers_update(rte *old, rte *next);
 int rt_feed_channel(struct channel *c);
 void rt_feed_channel_abort(struct channel *c);
 int rte_update_in(struct channel *c, const net_addr *n, rte *new, struct rte_src *src);

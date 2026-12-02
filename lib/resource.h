@@ -50,6 +50,15 @@ void rfree(void *);			/* Free single resource */
 struct dump_request;
 void rdump(struct dump_request *, void *);	/* Dump to debug output */
 void resource_dump(struct dump_request *);	/* Dump the root pool */
+struct dump_list_cursor {
+  struct dump_list_cursor **owner, *link;
+  node *next, *item, *child;
+  uint bucket, offset;
+};
+struct dump_list_cursor *dump_list_start(struct dump_request *, struct dump_list_cursor **, list *);
+node *dump_list_next(struct dump_request *, struct dump_list_cursor *);
+void dump_list_removed(struct dump_list_cursor *, node *);
+void dump_list_end(struct dump_request *);
 struct resmem rmemsize(void *res);		/* Return size of memory used by the resource */
 void rlookup(unsigned long);		/* Look up address (only for debugging) */
 void rmove(void *, pool *);		/* Move to a different pool */

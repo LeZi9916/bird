@@ -400,8 +400,13 @@ rpki_stop_expire_timer_event(struct rpki_cache *cache)
 static int
 rpki_connection_pending(struct rpki_cache *cache)
 {
+#ifdef HAVE_LIBSSH
   sock *sk = cache->tr_sock->sk;
-  return cache->resolve_req || (sk && (sk->type == SK_SSH_ACTIVE) && (sk->fd < 0));
+  if (sk && sk->type == SK_SSH_ACTIVE && sk->ssh->connect_req)
+    return true;
+#endif
+
+  return !!cache->resolve_req;
 }
 
 static int
@@ -470,6 +475,9 @@ static void
 rpki_retry_hook(timer *tm)
 {
   struct rpki_cache *cache = tm->data;
+
+  if (rpki_connection_pending(cache))
+    return;
 
   CACHE_DBG(cache, "%s", rpki_cache_state_to_str(cache->state));
 

@@ -13,21 +13,23 @@ CF_HDR
 #include "filter/f-inst.h"
 #include "filter/data.h"
 
+struct f_method_scope {
+  struct f_inst *object;
+  struct sym_scope *main;
+  struct sym_scope scope;
+};
+
 CF_DEFINES
 
 static inline u32 pair(u32 a, u32 b) { return (a << 16) | b; }
 static inline u32 pair_a(u32 p) { return p >> 16; }
 static inline u32 pair_b(u32 p) { return p & 0xFFFF; }
 
-static struct symbol *this_function;
-static struct sym_scope *this_for_scope;
+CF_LOCAL(struct symbol *, this_function)
+CF_LOCAL(struct sym_scope *, this_for_scope)
 
-static struct f_method_scope {
-  struct f_inst *object;
-  struct sym_scope *main;
-  struct sym_scope scope;
-} f_method_scope_stack[32];
-static int f_method_scope_pos = -1;
+CF_LOCAL(struct f_method_scope, f_method_scope_stack, [[[32]]])
+CF_LOCAL(int, f_method_scope_pos)
 
 #define FM  (f_method_scope_stack[f_method_scope_pos])
 

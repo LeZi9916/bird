@@ -44,6 +44,7 @@
 #include <stdarg.h>
 
 #undef LOCAL_DEBUG
+#define PARSER 1
 
 #include "nest/bird.h"
 #include "nest/route.h"
@@ -56,12 +57,15 @@
 #include "lib/timer.h"
 #include "conf/conf.h"
 #include "filter/filter.h"
+#include "filter/f-inst.h"
+#include "conf/cf-parse.tab.h"
 #include "sysdep/unix/unix.h"
 
 
 static jmp_buf conf_jmpbuf;
 
 struct config *config, *new_config;
+u64 config_generation;
 pool *config_pool;
 
 static struct config *old_config;	/* Old configuration */
@@ -114,78 +118,147 @@ config_alloc(const char *name)
   return c;
 }
 
-/**
- * config_parse - parse a configuration
- * @c: configuration
- *
- * config_parse() reads input by calling a hook function pointed to
- * by @cf_read_hook and parses it according to the configuration
- * grammar. It also calls all the preconfig and postconfig hooks
- * before, resp. after parsing.
- *
- * Result: 1 if the config has been parsed successfully, 0 if any
- * error has occurred (such as anybody calling cf_error()) and
- * the @err_msg field has been set to the error message.
- */
-int
-config_parse(struct config *c)
+struct cf_parse_context {
+  struct config *config;
+  const struct cf_source *source;
+  linpool *scratch;
+  struct cf_lexer *lexer;
+  struct cf_grammar *grammar;
+  cf_pstate *parser;
+  bool cli;
+};
+
+struct cf_parse_context *
+config_parse_context(struct config *c, const struct cf_source *source)
 {
-  int done = 0;
-  DBG("Parsing configuration file `%s'\n", c->file_name);
+  struct cf_parse_context *ctx = lp_allocz(c->mem, sizeof(*ctx));
+  ctx->config = c;
+  ctx->source = source;
+  /* Semantic values can point into temporary memory between parser steps. */
+  ctx->scratch = lp_new_default(c->pool);
+  return ctx;
+}
+
+enum cf_parse_result
+config_parse_step(struct cf_parse_context *ctx)
+{
+  struct config *c = ctx->config;
+  enum cf_parse_result result = CF_PARSE_ERROR;
+  btime deadline = ctx->source ? current_time_now() + 5 MS_ : 0;
+  linpool *saved_tmp_pool = tmp_linpool;
+
+  if (ctx->scratch)
+    tmp_linpool = ctx->scratch;
   new_config = c;
   cfg_mem = c->mem;
   if (setjmp(conf_jmpbuf))
     goto cleanup;
 
-  cf_lex_init(0, c);
-  sysdep_preconfig(c);
-  protos_preconfig(c);
-  mpls_preconfig(c);
-  rt_preconfig(c);
-  cf_parse();
-  rt_postconfig(c);
+  if (!ctx->lexer)
+  {
+    ctx->lexer = cf_lex_create(ctx->cli, c, ctx->source);
+    ctx->grammar = cf_grammar_new();
+    ctx->parser = cf_pstate_new();
+    if (!ctx->parser)
+      cf_error("Cannot allocate parser state");
 
-  if (EMPTY_LIST(c->protos))
-    cf_error("No protocol is specified in the config file");
+    if (!ctx->cli)
+    {
+      sysdep_preconfig(c);
+      protos_preconfig(c);
+      mpls_preconfig(c);
+      rt_preconfig(c);
+    }
+  }
 
-  /*
-  if (!c->router_id)
-    cf_error("Router ID must be configured manually");
-  */
+  cf_lex_activate(ctx->lexer, deadline);
+  cf_grammar_activate(ctx->grammar);
+  for (uint count = 0; ; count++)
+  {
+    if (deadline && (count == 256 || (count && current_time_now() >= deadline)))
+    {
+      result = CF_PARSE_YIELD;
+      break;
+    }
 
-  done = 1;
+    YYSTYPE value = {};
+    int token = cf_lex_next(ctx->lexer, &value);
+    if (token == CF_LEX_INCLUDE)
+    {
+      result = CF_PARSE_INCLUDE;
+      break;
+    }
+    if (token == CF_LEX_YIELD)
+    {
+      result = CF_PARSE_YIELD;
+      break;
+    }
+
+    int status = cf_push_parse(ctx->parser, token, &value);
+    if (c->err_msg)
+      break;
+    if (status == YYPUSH_MORE)
+      continue;
+    if (status)
+      cf_error("Could not parse configuration");
+
+    if (!ctx->cli)
+    {
+      rt_postconfig(c);
+      if (EMPTY_LIST(c->protos))
+        cf_error("No protocol is specified in the config file");
+    }
+    result = CF_PARSE_OK;
+    break;
+  }
 
 cleanup:
+  if (ctx->lexer)
+    cf_lex_suspend(ctx->lexer);
+  cf_grammar_activate(NULL);
   new_config = NULL;
   cfg_mem = NULL;
-  return done;
+  tmp_linpool = saved_tmp_pool;
+  return result;
 }
 
-/**
- * cli_parse - parse a CLI command
- * @c: temporary config structure
- *
- * cli_parse() is similar to config_parse(), but instead of a configuration,
- * it parses a CLI command. See the CLI module for more information.
- */
-int
-cli_parse(struct config *c)
+const char *
+config_include_path(struct cf_parse_context *ctx, bool *wildcard)
 {
-  int done = 0;
-  new_config = c;
-  cfg_mem = c->mem;
-  if (setjmp(conf_jmpbuf))
-    goto cleanup;
+  return cf_lex_include_path(ctx->lexer, wildcard);
+}
 
-  cf_lex_init(1, c);
-  cf_parse();
-  done = 1;
+void
+config_include_ready(struct cf_parse_context *ctx, const struct cf_source *files, const char *error)
+{
+  cf_lex_include_ready(ctx->lexer, files, error);
+}
 
-cleanup:
-  new_config = NULL;
-  cfg_mem = NULL;
+void
+config_parse_release(struct cf_parse_context *ctx)
+{
+  if (!ctx)
+    return;
+
+  cf_lex_free(ctx->lexer);
+  if (ctx->parser)
+    cf_pstate_delete(ctx->parser);
+  rfree(ctx->scratch);
+}
+
+/* Startup and CLI commands can finish synchronously. Only runtime file input
+ * has a source and can suspend the parser. */
+static int
+config_parse_sync(struct config *c, bool cli)
+{
+  struct cf_parse_context ctx = { .config = c, .cli = cli };
+  int done = config_parse_step(&ctx) == CF_PARSE_OK;
+  config_parse_release(&ctx);
   return done;
 }
+
+int config_parse(struct config *c) { return config_parse_sync(c, false); }
+int cli_parse(struct config *c) { return config_parse_sync(c, true); }
 
 /**
  * config_free - free a configuration
@@ -287,6 +360,7 @@ config_do_commit(struct config *c, int type)
   old_config = config;
   old_cftype = type;
   config = c;
+  config_generation++;
 
   configuring = 1;
   if (old_config && !config->shutdown)
@@ -319,7 +393,10 @@ static void
 config_done(void *unused UNUSED)
 {
   if (config->shutdown)
+  {
     sysdep_shutdown_done();
+    return;
+  }
 
   configuring = 0;
   if (old_config)
@@ -376,7 +453,7 @@ config_commit(struct config *c, int type, uint timeout)
 
   undo_available = 1;
   if (timeout)
-    tm_start(config_timer, timeout S);
+    tm_start(config_timer, timeout S_);
   else
     tm_stop(config_timer);
 
@@ -561,6 +638,15 @@ order_shutdown(int gr)
   shutting_down = 1;
 }
 
+void
+cf_parser_error(const char *msg)
+{
+  new_config->err_msg = cfg_strdup(msg);
+  new_config->err_lino = ifs->lino;
+  new_config->err_chno = ifs->chno - ifs->toklen + 1;
+  new_config->err_file_name = ifs->file_name;
+}
+
 /**
  * cf_error - report a configuration error
  * @msg: printf-like format string
@@ -579,11 +665,7 @@ cf_error(const char *msg, ...)
   if (bvsnprintf(buf, sizeof(buf), msg, args) < 0)
     strcpy(buf, "<bug: error message too long>");
   va_end(args);
-  new_config->err_msg = cfg_strdup(buf);
-  new_config->err_lino = ifs->lino;
-  new_config->err_chno = ifs->chno - ifs->toklen + 1;
-  new_config->err_file_name = ifs->file_name;
-  cf_lex_unwind();
+  cf_parser_error(buf);
   longjmp(conf_jmpbuf, 1);
 }
 

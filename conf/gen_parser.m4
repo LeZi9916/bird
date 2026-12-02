@@ -12,18 +12,25 @@ m4_divert(-1)m4_dnl
 #	2	types etc.
 #	3	rules
 #	4	C code
+#	5	headers needed by parser state
+#	6	parser state fields
+#	7	parser state accessors
 
 # Common aliases
 m4_define(DNL, `m4_dnl')
 
 # Define macros for defining sections
 m4_define(CF_ZONE, `m4_divert($1)/* $2 from m4___file__ */')
-m4_define(CF_HDR, `CF_ZONE(1, Headers)')
+m4_define(CF_HDR, `CF_ZONE(5, Headers)')
 m4_define(CF_DEFINES, `CF_ZONE(1, Defines)')
 m4_define(CF_DECLS, `CF_ZONE(2, Declarations)')
 m4_define(CF_GRAMMAR, `CF_ZONE(3, Grammar)')
 m4_define(CF_CODE, `CF_ZONE(4, C Code)')
 m4_define(CF_END, `m4_divert(-1)')
+
+m4_define(CF_LOCAL, `m4_divert(6)  $1 state_$2$3;
+m4_divert(7)#define $2 (grammar->state_$2)
+m4_divert(1)DNL')
 
 # Simple iterator
 m4_define(CF_itera, `m4_ifelse($#, 1, [[CF_iter($1)]], [[CF_iter($1)[[]]CF_itera(m4_shift($@))]])')
@@ -61,6 +68,14 @@ m4_define(CF_ENUM_PX, `CF_enum(m4_substr($1, 7), $1)')
 m4_m4wrap(`
 m4_divert(0)DNL
 %{
+m4_undivert(5)DNL
+struct cf_grammar {
+m4_undivert(6)DNL
+};
+static struct cf_grammar *grammar;
+void cf_grammar_activate(struct cf_grammar *g) { grammar = g; }
+struct cf_grammar *cf_grammar_new(void) { return cfg_allocz(sizeof(*grammar)); }
+m4_undivert(7)DNL
 m4_undivert(1)DNL
 %}
 

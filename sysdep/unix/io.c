@@ -68,12 +68,35 @@ struct rfile {
   FILE *f;
 };
 
+struct rfile_close_job {
+  struct io_job job;
+  FILE *file;
+};
+
+static void
+rf_close_job(struct io_job *io)
+{
+  struct rfile_close_job *job = (void *) io;
+  fclose(job->file);
+  xfree(job);
+}
+
 static void
 rf_free(resource *r)
 {
   struct rfile *a = (struct rfile *) r;
 
-  fclose(a->f);
+  if (!a->f)
+    return;
+  if (!io_loop_running)
+  {
+    fclose(a->f);
+    return;
+  }
+
+  struct rfile_close_job *job = xmalloc(sizeof(*job));
+  *job = (struct rfile_close_job) { .job.free = rf_close_job, .file = a->f };
+  io_dispose_job(IO_QUEUE_OUTPUT, &job->job);
 }
 
 static void
@@ -123,6 +146,15 @@ rf_file(struct rfile *f)
   return f->f;
 }
 
+void *
+rf_take_file(struct rfile *f)
+{
+  FILE *file = f->f;
+  f->f = NULL;
+  rfree(f);
+  return file;
+}
+
 int
 rf_fileno(struct rfile *f)
 {
@@ -133,141 +165,347 @@ rf_fileno(struct rfile *f)
  *	Dumping to files
  */
 
-struct dump_request_file {
-  struct dump_request dr;
-  uint pos, max; int fd;
-  uint last_progress_info;
-  char data[0];
+#define DUMP_BUFFER_INITIAL (64 * 1024)
+#define DUMP_BUFFER_LIMIT (4 * 1024 * 1024)
+#define DUMP_MAX_ACTIVE 16
+
+struct dump_file_target {
+  int fd;
+  char *path, *temporary;
 };
 
+struct dump_file_job {
+  struct io_job job;
+  struct dump_file_target *target;
+  uint length;
+  int error;
+  bool open, finish, discard;
+  char data[];
+};
+
+struct dump_request_file {
+  struct dump_request dr;
+  cli *client;
+  struct io_request *request;
+  struct dump_file_target *target;
+  event *event;
+  timer *timeout;
+  void (*encode)(struct dump_request *);
+  char *path;
+  char *buffer;
+  uint length, capacity;
+  int error;
+};
+
+static uint dumps_active;
+
 static void
-dump_to_file_flush(struct dump_request_file *req)
+dump_target_free(struct dump_file_target *target)
 {
-  if (req->fd < 0)
+  if (!target)
     return;
 
-  for (uint sent = 0; sent < req->pos; )
-  {
-    int e = write(req->fd, &req->data[sent], req->pos - sent);
-    if (e <= 0)
-    {
-      req->dr.report(&req->dr, 8009, "Failed to write data: %m");
-      close(req->fd);
-      req->fd = -1;
-      return;
-    }
-    sent += e;
-  }
-
-  req->dr.size += req->pos;
-  req->pos = 0;
-
-  for (uint reported = 0; req->dr.size >> req->last_progress_info; req->last_progress_info++)
-    if (!reported++)
-      req->dr.report(&req->dr, -13, "... dumped %lu bytes in %t s",
-	  req->dr.size, current_time_now() - req->dr.begin);
+  if (target->fd >= 0)
+    close(target->fd);
+  if (target->temporary)
+    unlink(target->temporary);
+  xfree(target->temporary);
+  xfree(target->path);
+  xfree(target);
 }
 
 static void
-dump_to_file_write(struct dump_request *dr, const char *fmt, ...)
+dump_file_execute(struct dump_file_job *job)
+{
+  struct dump_file_target *target = job->target;
+  if (job->open)
+  {
+    struct stat st;
+    if (lstat(target->path, &st) == 0)
+    {
+      job->error = EEXIST;
+      return;
+    }
+    if (errno != ENOENT)
+    {
+      job->error = errno;
+      return;
+    }
+
+    static const char suffix[] = ".bird-dump.XXXXXX";
+    const char *slash = strrchr(target->path, '/');
+    size_t len = slash ? (size_t) (slash + 1 - target->path) : 0;
+    char *path = xmalloc(len + sizeof(suffix));
+    memcpy(path, target->path, len);
+    memcpy(path + len, suffix, sizeof(suffix));
+    target->fd = mkstemp(path);
+    if (target->fd >= 0)
+    {
+      target->temporary = path;
+      if (fcntl(target->fd, F_SETFD, FD_CLOEXEC) < 0)
+        job->error = errno;
+    }
+    else
+    {
+      job->error = errno;
+      xfree(path);
+    }
+    return;
+  }
+
+  if (job->discard)
+    return;
+
+  for (uint pos = 0; pos < job->length; )
+  {
+    ssize_t n = write(target->fd, job->data + pos, job->length - pos);
+    if (n > 0)
+      pos += n;
+    else if (!n || errno != EINTR)
+    {
+      job->error = n ? errno : EIO;
+      return;
+    }
+  }
+
+  if (!job->finish)
+    return;
+
+  if (fchmod(target->fd, S_IRUSR) < 0)
+    job->error = errno;
+  if (close(target->fd) < 0 && !job->error)
+    job->error = errno;
+  target->fd = -1;
+  if (!job->error && io_job_cancelled(&job->job))
+    job->error = ECANCELED;
+  if (!job->error && link(target->temporary, target->path) < 0)
+    job->error = errno;
+}
+
+static void
+dump_file_work(struct io_job *io)
+{
+  struct dump_file_job *job = (void *) io;
+  dump_file_execute(job);
+  if (job->finish || job->error)
+  {
+    dump_target_free(job->target);
+    job->target = NULL;
+  }
+}
+
+static void
+dump_file_free(struct io_job *io)
+{
+  struct dump_file_job *job = (void *) io;
+  dump_target_free(job->target);
+  xfree(job);
+}
+
+static void
+dump_request_free(struct dump_request_file *req)
+{
+  rfree(req->request);
+  rfree(req->timeout);
+  rfree(req->event);
+  if (req->dr.free_cursor)
+    req->dr.free_cursor(req->dr.cursor);
+  if (req->target)
+  {
+    struct dump_file_job *job = xmalloc(sizeof(*job));
+    *job = (struct dump_file_job) { .job = { .free = dump_file_free }, .target = req->target };
+    io_dispose_job(IO_QUEUE_DUMP, &job->job);
+  }
+  xfree(req->path);
+  xfree(req->buffer);
+  xfree(req);
+  dumps_active--;
+}
+
+static void
+dump_file_report(struct dump_request_file *req, int error)
+{
+  cli *c = req->client;
+  if (c)
+  {
+    c->waiting = false;
+    c->cleanup = NULL;
+    c->rover = NULL;
+
+    if (error)
+      cli_printf(c, 8009, "Failed to dump to %s: %M", req->path, error);
+    else
+      cli_printf(c, 13, "Dumped %lu bytes in %t s", req->dr.size, current_time_now() - req->dr.begin);
+    cli_write_trigger(c);
+  }
+  else if (error)
+    log(L_ERR "Failed to dump to %s: %M", req->path, error);
+  else
+    log(L_INFO "Dumped %lu bytes to %s in %t s", req->dr.size, req->path, current_time_now() - req->dr.begin);
+
+  dump_request_free(req);
+}
+
+static void
+dump_file_done(struct io_job *io, void *data)
+{
+  struct dump_file_job *job = (void *) io;
+  struct dump_request_file *req = data;
+  req->request = NULL;
+  tm_stop(req->timeout);
+
+  req->dr.size += job->error ? 0 : job->length;
+  if (job->error || job->finish)
+  {
+    dump_file_report(req, job->error ?: req->error);
+    return;
+  }
+
+  req->target = job->target;
+  job->target = NULL;
+  ev_schedule_work(req->event);
+}
+
+static bool
+dump_file_submit(struct dump_request_file *req, bool open, bool finish)
+{
+  uint length = req->error ? 0 : req->length;
+  struct dump_file_job *job = xmalloc(sizeof(*job) + length);
+  *job = (struct dump_file_job) {
+    .job = { .run = dump_file_work, .done = dump_file_done, .free = dump_file_free },
+    .target = req->target, .length = length,
+    .open = open, .finish = finish, .discard = req->error != 0,
+  };
+
+  if (length)
+    memcpy(job->data, req->buffer, length);
+  req->request = io_submit_job(&root_pool, IO_QUEUE_DUMP, &job->job, req);
+  if (!req->request)
+  {
+    xfree(job);
+    return false;
+  }
+
+  req->target = NULL;
+  req->length = 0;
+  tm_start(req->timeout, 30 S);
+  return true;
+}
+
+static void
+dump_file_write(struct dump_request *dr, const char *fmt, ...)
 {
   struct dump_request_file *req = SKIP_BACK(struct dump_request_file, dr, dr);
-
-  for (uint phase = 0; (req->fd >= 0) && (phase < 2); phase++)
+  while (!req->error)
   {
     va_list args;
     va_start(args, fmt);
-    int i = bvsnprintf(&req->data[req->pos], req->max - req->pos, fmt, args);
+    int n = bvsnprintf(req->buffer + req->length, req->capacity - req->length, fmt, args);
     va_end(args);
-
-    if (i >= 0)
+    if (n >= 0)
     {
-      req->pos += i;
+      req->length += n;
       return;
     }
+
+    if (req->capacity >= DUMP_BUFFER_LIMIT)
+      req->error = EFBIG;
     else
-      dump_to_file_flush(req);
+    {
+      req->capacity *= 2;
+      char *buffer = realloc(req->buffer, req->capacity);
+      if (buffer)
+        req->buffer = buffer;
+      else
+        req->error = ENOMEM;
+    }
   }
-
-  bug("Too long dump call");
 }
-
-struct dump_request *
-dump_to_file_init(off_t offset)
-{
-  ASSERT_DIE(offset + sizeof(struct dump_request_file) + 1024 < (unsigned long) page_size);
-
-  struct dump_request_file *req = alloc_page() + offset;
-  *req = (struct dump_request_file) {
-    .dr = {
-      .write = dump_to_file_write,
-      .begin = current_time_now(),
-      .offset = offset,
-    },
-    .max = page_size - offset - OFFSETOF(struct dump_request_file, data[0]),
-    .fd = -1,
-  };
-
-  return &req->dr;
-}
-
-void
-dump_to_file_run(struct dump_request *dr, const char *file, const char *what, void (*dump)(struct dump_request *))
-{
-  struct dump_request_file *req = SKIP_BACK(struct dump_request_file, dr, dr);
-  req->fd = open(file, O_CREAT | O_WRONLY | O_EXCL, S_IRUSR);
-
-  if (req->fd < 0)
-  {
-    dr->report(dr, 8009, "Failed to open file %s: %m", file);
-    goto cleanup;
-  }
-
-  dr->report(dr, -13, "Dumping %s to %s", what, file);
-
-  dump(dr);
-
-  if (req->fd >= 0)
-  {
-    dump_to_file_flush(req);
-    close(req->fd);
-  }
-
-  btime end = current_time_now();
-  dr->report(dr, 13, "Dumped %lu bytes in %t s", dr->size, end - dr->begin);
-
-cleanup:
-  free_page(((void *) req) - dr->offset);
-}
-
-struct dump_request_cli {
-  cli *cli;
-  struct dump_request dr;
-};
 
 static void
-cmd_dump_report(struct dump_request *dr, int state, const char *fmt, ...)
+dump_file_encode(void *data)
 {
-  struct dump_request_cli *req = SKIP_BACK(struct dump_request_cli, dr, dr);
-  va_list args;
-  va_start(args, fmt);
-  cli_vprintf(req->cli, state, fmt, args);
-  va_end(args);
+  struct dump_request_file *req = data;
+  req->dr.deadline = current_time_now() + 5 MS;
+  req->dr.remaining = 256;
+  req->dr.paused = false;
+  req->encode(&req->dr);
+  if (req->request)
+    return;
+  if (!req->error)
+    req->error = req->dr.error;
+
+  if (!dump_file_submit(req, false, req->error || !req->dr.paused))
+    dump_file_report(req, errno);
+}
+
+static void
+dump_file_timeout(timer *t)
+{
+  dump_file_report(t->data, ETIMEDOUT);
+}
+
+static void
+dump_file_disconnect(cli *c)
+{
+  dump_request_free(c->rover);
+}
+
+static void
+dump_start(cli *client, const char *path, const char *what, void (*dump)(struct dump_request *))
+{
+  if (dumps_active == DUMP_MAX_ACTIVE)
+  {
+    if (client)
+      cli_printf(client, 8009, "Too many active dumps");
+    else
+      log(L_ERR "Too many active dumps");
+    return;
+  }
+
+  dumps_active++;
+  struct dump_request_file *req = xmalloc(sizeof(*req));
+  *req = (struct dump_request_file) {
+    .dr = { .begin = current_time_now(), .write = dump_file_write },
+    .client = client, .encode = dump, .path = xstrdup(path),
+    .buffer = xmalloc(DUMP_BUFFER_INITIAL), .capacity = DUMP_BUFFER_INITIAL,
+  };
+
+  req->target = xmalloc(sizeof(*req->target));
+  *req->target = (struct dump_file_target) { .fd = -1, .path = xstrdup(path) };
+  req->event = ev_new_init(&root_pool, dump_file_encode, req);
+  req->timeout = tm_new_init(&root_pool, dump_file_timeout, req, 0, 0);
+
+  if (!dump_file_submit(req, true, false))
+  {
+    dump_file_report(req, errno);
+    return;
+  }
+
+  if (client)
+  {
+    client->waiting = true;
+    client->cleanup = dump_file_disconnect;
+    client->rover = req;
+    cli_printf(client, -13, "Dumping %s to %s", what, path);
+  }
+  else
+    log(L_INFO "Dumping %s to %s", what, path);
 }
 
 void
-cmd_dump_file(struct cli *cli, const char *file, const char *what, void (*dump)(struct dump_request *))
+dump_to_file(const char *file, const char *what, void (*dump)(struct dump_request *))
 {
-  if (cli->restricted)
-    return cli_printf(cli, 8007, "Access denied");
+  dump_start(NULL, file, what, dump);
+}
 
-  struct dump_request_cli *req = SKIP_BACK(struct dump_request_cli, dr,
-      dump_to_file_init(OFFSETOF(struct dump_request_cli, dr)));
-
-  req->cli = cli;
-  req->dr.report = cmd_dump_report;
-
-  dump_to_file_run(&req->dr, file, what, dump);
+void
+cmd_dump_file(cli *client, const char *file, const char *what, void (*dump)(struct dump_request *))
+{
+  if (client->restricted)
+    cli_printf(client, 8007, "Access denied");
+  else
+    dump_start(client, file, what, dump);
 }
 
 
@@ -933,6 +1171,7 @@ sk_log_error(sock *s, const char *p)
  */
 
 static list sock_list;
+static struct dump_list_cursor *sock_dumps;
 static struct birdsock *current_sock;
 static struct birdsock *stored_sock;
 
@@ -972,6 +1211,8 @@ sk_free_bufs(sock *s)
 }
 
 #ifdef HAVE_LIBSSH
+static void sk_ssh_schedule_close(struct ssh_sock *ssh);
+
 static void
 sk_ssh_free(sock *s)
 {
@@ -983,19 +1224,8 @@ sk_ssh_free(sock *s)
   s->ssh = NULL;
   rfree(ssh->connect_req);
 
-  if (ssh->channel)
-  {
-    if (ssh_channel_is_open(ssh->channel))
-      ssh_channel_close(ssh->channel);
-    ssh_channel_free(ssh->channel);
-    ssh->channel = NULL;
-  }
-
   if (ssh->session)
-  {
-    ssh_disconnect(ssh->session);
-    ssh_free(ssh->session);
-  }
+    sk_ssh_schedule_close(ssh);
 
   xfree((char *) s->host);
   xfree((char *) ssh->username);
@@ -1027,6 +1257,8 @@ sk_free(resource *r)
       current_sock = sk_next(s);
     if (s == stored_sock)
       stored_sock = sk_next(s);
+    if (sock_dumps)
+      dump_list_removed(sock_dumps, &s->n);
     rem_node(&s->n);
   }
 
@@ -1494,61 +1726,277 @@ sk_ssh_connect(sock *s)
   return SSH_OK;
 }
 
-struct ssh_connect_job {
-  struct io_job job;
-  ssh_session session;
-  int status;
+enum ssh_worker_operation {
+  SSH_OP_IDLE,
+  SSH_OP_CONNECT,
+  SSH_OP_READ,
+  SSH_OP_WRITE,
+  SSH_OP_CLOSE,
 };
 
-static void
-ssh_connect_run(struct io_job *io)
-{
-  struct ssh_connect_job *job = (void *) io;
+struct ssh_worker_job {
+  struct io_job job;
+  struct ssh_sock ssh;
+  char *host;
+  uint port;
+  uint len;
+  int status, fd, error;
+  short poll_events;
+  enum ssh_worker_operation op;
+  byte data[];
+};
 
-  /* Even in nonblocking mode, the first ssh_connect() resolves hostnames. */
-  job->status = ssh_connect(job->session);
+static bool sk_ssh_schedule(sock *s, enum ssh_worker_operation op);
+static void call_rx_hook(sock *s, int size);
+static inline void reset_tx_buffer(sock *s);
+
+static bool
+ssh_worker_init(struct ssh_worker_job *job)
+{
+  ssh_session sess = ssh_new();
+  if (sess == NULL)
+    return false;
+
+  const int verbosity = SSH_LOG_NOLOG;
+  ssh_options_set(sess, SSH_OPTIONS_LOG_VERBOSITY, &verbosity);
+  ssh_options_set(sess, SSH_OPTIONS_HOST, job->host);
+  ssh_options_set(sess, SSH_OPTIONS_PORT, &(job->port));
+  /* TODO: Add SSH_OPTIONS_BINDADDR */
+  ssh_options_set(sess, SSH_OPTIONS_USER, job->ssh.username);
+
+  if (job->ssh.server_hostkey_path)
+    ssh_options_set(sess, SSH_OPTIONS_KNOWNHOSTS, job->ssh.server_hostkey_path);
+
+  if (job->ssh.client_privkey_path)
+    ssh_options_set(sess, SSH_OPTIONS_IDENTITY, job->ssh.client_privkey_path);
+
+  ssh_set_blocking(sess, 0);
+
+  job->ssh.session = sess;
+  return true;
 }
 
 static void
-ssh_connect_done(struct io_job *io, void *data)
+ssh_worker_run(struct io_job *io)
 {
-  struct ssh_connect_job *job = (void *) io;
-  sock *s = data;
-
-  ssh_session session = job->session;
-  job->session = NULL;
-  s->ssh->session = session;
-  s->ssh->connect_req = NULL;
-
-  int fd = ssh_get_fd(session);
-  if ((job->status == SSH_ERROR) || (fd < 0))
+  struct ssh_worker_job *job = (void *) io;
+  struct ssh_sock *ssh = &job->ssh;
+  switch (job->op)
   {
-    s->err = ssh_get_error(session);
-    s->err_hook(s, ssh_get_error_code(session) ?: EIO);
+  case SSH_OP_CONNECT:
+  {
+    if (!ssh->session && !ssh_worker_init(job))
+    {
+      job->status = SSH_ERROR;
+      job->error = ENOMEM;
+      strcpy(ssh->error_message, "Cannot create an SSH session");
+      return;
+    }
+    sock s = { .ssh = ssh, .host = job->host, .dport = job->port };
+    job->status = sk_ssh_connect(&s);
+    break;
+  }
+  case SSH_OP_READ:
+    job->status = ssh_channel_read_nonblocking(ssh->channel, job->data, job->len, 0);
+    if (job->status == 0 && ssh_channel_is_eof(ssh->channel))
+      job->status = SSH_EOF;
+    break;
+  case SSH_OP_WRITE:
+    job->status = ssh_channel_write(ssh->channel, job->data, job->len);
+    if (job->status == 0)
+      job->status = SSH_AGAIN;
+    break;
+  case SSH_OP_CLOSE:
+    if (ssh->channel)
+      ssh_channel_free(ssh->channel);
+    ssh_disconnect(ssh->session);
+    ssh_free(ssh->session);
+    ssh->session = NULL;
+    ssh->channel = NULL;
+    return;
+  default:
     return;
   }
 
-  if (job->status == SSH_OK)
-    s->ssh->state = SK_SSH_SERVER_KNOWN;
+  job->fd = ssh_get_fd(ssh->session);
+  if (job->status == SSH_ERROR || job->fd < 0)
+  {
+    job->error = ssh_get_error_code(ssh->session) ?: EIO;
+    bsnprintf(ssh->error_message, sizeof(ssh->error_message), "%s", ssh_get_error(ssh->session));
+  }
 
-  s->fd = fd;
-  if (!(s->flags & SKF_THREAD))
-    sk_insert(s);
-
-  if (s->ssh->connect_hook)
-    s->ssh->connect_hook(s);
+  if (job->status == SSH_AGAIN)
+  {
+    int flags = ssh_get_poll_flags(ssh->session);
+    if (flags & SSH_READ_PENDING)
+      job->poll_events |= POLLIN;
+    if (flags & SSH_WRITE_PENDING)
+      job->poll_events |= POLLOUT;
+  }
 }
 
 static void
-ssh_connect_free(struct io_job *io)
+ssh_worker_done(struct io_job *io, void *data)
 {
-  struct ssh_connect_job *job = (void *) io;
-  if (job->session)
+  struct ssh_worker_job *job = (void *) io;
+  if (job->op == SSH_OP_CLOSE)
+    return;
+
+  sock *s = data;
+  ssh_session session = job->ssh.session;
+  s->ssh->session = session;
+  s->ssh->channel = job->ssh.channel;
+  s->ssh->state = job->ssh.state;
+  s->ssh->connect_req = NULL;
+  job->ssh.session = NULL;
+  job->ssh.channel = NULL;
+
+  int fd = job->fd;
+  int status = job->status;
+  if (status == SSH_EOF)
   {
-    ssh_disconnect(job->session);
-    ssh_free(job->session);
+    s->err_hook(s, 0);
+    return;
   }
+  if (status == SSH_ERROR || fd < 0)
+  {
+    memcpy(s->ssh->error_message, job->ssh.error_message, sizeof(s->ssh->error_message));
+    s->err = s->ssh->error_message;
+    s->err_hook(s, job->error);
+    return;
+  }
+
+  if (s->fd < 0 && !(s->flags & SKF_THREAD))
+    sk_insert(s);
+  s->fd = fd;
+  s->ssh->poll_events = job->poll_events ?: (POLLIN | POLLOUT);
+  s->ssh->retry_operation = (status == SSH_AGAIN) ? job->op : SSH_OP_IDLE;
+
+  if (job->op == SSH_OP_CONNECT)
+  {
+    if (s->ssh->connect_hook)
+      s->ssh->connect_hook(s);
+    if (status == SSH_OK)
+      sk_ssh_connected(s);
+  }
+  else if (job->op == SSH_OP_WRITE && status > 0)
+  {
+    s->ttx += status;
+    if (s->ttx == s->tpos)
+    {
+      reset_tx_buffer(s);
+      if (s->tx_hook)
+        s->tx_hook(s);
+    }
+  }
+  else if (job->op == SSH_OP_READ && status > 0)
+  {
+    memcpy(s->rpos, job->data, status);
+    s->rpos += status;
+
+    /* The protocol may close the socket while consuming the packet. */
+    current_sock = s;
+    call_rx_hook(s, s->rpos - s->rbuf);
+    bool alive = current_sock == s;
+    current_sock = NULL;
+
+    /* libssh may have buffered data without further readiness on its fd. */
+    if (alive && !s->ssh->connect_req && s->rpos < s->rbuf + s->rbsize &&
+        !sk_ssh_schedule(s, (s->ttx != s->tpos) ? SSH_OP_WRITE : SSH_OP_READ))
+      s->err_hook(s, errno);
+  }
+}
+
+static void
+ssh_worker_free(struct io_job *io)
+{
+  struct ssh_worker_job *job = (void *) io;
+  if (job->ssh.channel)
+    ssh_channel_free(job->ssh.channel);
+  if (job->ssh.session)
+  {
+    ssh_disconnect(job->ssh.session);
+    ssh_free(job->ssh.session);
+  }
+  xfree(job->host);
+  xfree((char *) job->ssh.username);
+  xfree((char *) job->ssh.client_privkey_path);
+  xfree((char *) job->ssh.server_hostkey_path);
   xfree(job);
+}
+
+static struct ssh_worker_job *
+ssh_worker_new(struct ssh_sock *ssh, enum ssh_worker_operation op, uint len)
+{
+  struct ssh_worker_job *job = xmalloc(sizeof(*job) + len);
+  *job = (struct ssh_worker_job) {
+    .job = { .run = ssh_worker_run, .done = ssh_worker_done, .free = ssh_worker_free },
+    .ssh = { .session = ssh->session, .channel = ssh->channel, .state = ssh->state },
+    .op = op,
+    .len = len,
+  };
+  return job;
+}
+
+static bool
+ssh_worker_submit(struct ssh_sock *ssh, struct ssh_worker_job *job, sock *s)
+{
+  struct io_request *req = io_submit_job(&root_pool, IO_QUEUE_SSH, &job->job, s);
+  if (!req)
+  {
+    int err = errno;
+    job->ssh.session = NULL;
+    job->ssh.channel = NULL;
+    ssh_worker_free(&job->job);
+    errno = err;
+    return false;
+  }
+
+  ssh->session = NULL;
+  ssh->channel = NULL;
+  if (s)
+    ssh->connect_req = req;
+  return true;
+}
+
+static void
+sk_ssh_schedule_close(struct ssh_sock *ssh)
+{
+  struct ssh_worker_job *job = ssh_worker_new(ssh, SSH_OP_CLOSE, 0);
+  io_dispose_job(IO_QUEUE_SSH, &job->job);
+}
+
+static bool
+sk_ssh_schedule(sock *s, enum ssh_worker_operation op)
+{
+  struct ssh_sock *ssh = s->ssh;
+  if (ssh->connect_req)
+    return true;
+
+  if (ssh->retry_operation)
+    op = ssh->retry_operation;
+  uint len = (op == SSH_OP_READ) ? (s->rbuf + s->rbsize - s->rpos) :
+             (op == SSH_OP_WRITE) ? (s->tpos - s->ttx) : 0;
+  if (op == SSH_OP_READ && !len)
+  {
+    errno = ENOBUFS;
+    return false;
+  }
+
+  struct ssh_worker_job *job = ssh_worker_new(ssh, op, len);
+  if (op == SSH_OP_CONNECT)
+  {
+    job->host = xstrdup(s->host);
+    job->port = s->dport;
+    job->ssh.username = xstrdup(ssh->username);
+    job->ssh.client_privkey_path = ssh->client_privkey_path ? xstrdup(ssh->client_privkey_path) : NULL;
+    job->ssh.server_hostkey_path = ssh->server_hostkey_path ? xstrdup(ssh->server_hostkey_path) : NULL;
+    job->ssh.subsystem = ssh->subsystem;
+  }
+  if (op == SSH_OP_WRITE)
+    memcpy(job->data, s->ttx, len);
+
+  return ssh_worker_submit(ssh, job, s);
 }
 
 static int
@@ -1557,40 +2005,8 @@ sk_open_ssh(sock *s)
   if (!s->ssh)
     bug("sk_open() sock->ssh is not allocated");
 
-  ssh_session sess = ssh_new();
-  if (sess == NULL)
-    ERR_MSG("Cannot create a ssh session");
-
-  const int verbosity = SSH_LOG_NOLOG;
-  ssh_options_set(sess, SSH_OPTIONS_LOG_VERBOSITY, &verbosity);
-  ssh_options_set(sess, SSH_OPTIONS_HOST, s->host);
-  ssh_options_set(sess, SSH_OPTIONS_PORT, &(s->dport));
-  /* TODO: Add SSH_OPTIONS_BINDADDR */
-  ssh_options_set(sess, SSH_OPTIONS_USER, s->ssh->username);
-
-  if (s->ssh->server_hostkey_path)
-    ssh_options_set(sess, SSH_OPTIONS_KNOWNHOSTS, s->ssh->server_hostkey_path);
-
-  if (s->ssh->client_privkey_path)
-    ssh_options_set(sess, SSH_OPTIONS_IDENTITY, s->ssh->client_privkey_path);
-
-  ssh_set_blocking(sess, 0);
-
-  struct ssh_connect_job *job = xmalloc(sizeof(*job));
-  *job = (struct ssh_connect_job) {
-    .job = { .run = ssh_connect_run, .done = ssh_connect_done, .free = ssh_connect_free },
-    .session = sess,
-  };
-
-  /* The socket destructor cancels this request, including during pool teardown. */
-  s->ssh->connect_req = io_submit_job(&root_pool, &job->job, s);
-  if (!s->ssh->connect_req)
-  {
-    int err = errno;
-    ssh_connect_free(&job->job);
-    errno = err;
+  if (!sk_ssh_schedule(s, SSH_OP_CONNECT))
     ERR("Cannot start SSH connection");
-  }
 
   s->ttx = "";			/* Force s->ttx != s->tpos */
   return 0;
@@ -1973,24 +2389,14 @@ sk_maybe_write(sock *s)
 
 #ifdef HAVE_LIBSSH
   case SK_SSH:
-    while (s->ttx != s->tpos)
+    if (s->ttx == s->tpos)
+      return 1;
+    if (!sk_ssh_schedule(s, SSH_OP_WRITE))
     {
-      e = ssh_channel_write(s->ssh->channel, s->ttx, s->tpos - s->ttx);
-
-      if (e < 0)
-      {
-	s->err = ssh_get_error(s->ssh->session);
-	s->err_hook(s, ssh_get_error_code(s->ssh->session));
-
-	reset_tx_buffer(s);
-	/* EPIPE is just a connection close notification during TX */
-	s->err_hook(s, (errno != EPIPE) ? errno : 0);
-	return -1;
-      }
-      s->ttx += e;
+      s->err_hook(s, errno);
+      return -1;
     }
-    reset_tx_buffer(s);
-    return 1;
+    return 0;
 #endif
 
   case SK_UDP:
@@ -2112,46 +2518,9 @@ call_rx_hook(sock *s, int size)
 static int
 sk_read_ssh(sock *s)
 {
-  ssh_channel rchans[2] = { s->ssh->channel, NULL };
-  struct timeval timev = { 1, 0 };
-
-  if (ssh_channel_select(rchans, NULL, NULL, &timev) == SSH_EINTR)
-    return 1; /* Try again */
-
-  if (ssh_channel_is_eof(s->ssh->channel) != 0)
-  {
-    /* The remote side is closing the connection */
-    s->err_hook(s, 0);
-    return 0;
-  }
-
-  if (rchans[0] == NULL)
-    return 0; /* No data is available on the socket */
-
-  const uint used_bytes = s->rpos - s->rbuf;
-  const int read_bytes = ssh_channel_read_nonblocking(s->ssh->channel, s->rpos, s->rbsize - used_bytes, 0);
-  if (read_bytes > 0)
-  {
-    /* Received data */
-    s->rpos += read_bytes;
-    call_rx_hook(s, used_bytes + read_bytes);
-    return 1;
-  }
-  else if (read_bytes == 0)
-  {
-    if (ssh_channel_is_eof(s->ssh->channel) != 0)
-    {
-	/* The remote side is closing the connection */
-	s->err_hook(s, 0);
-    }
-  }
-  else
-  {
-    s->err = ssh_get_error(s->ssh->session);
-    s->err_hook(s, ssh_get_error_code(s->ssh->session));
-  }
-
-  return 0; /* No data is available on the socket */
+  if (!sk_ssh_schedule(s, SSH_OP_READ))
+    s->err_hook(s, errno);
+  return 0;
 }
 #endif
 
@@ -2244,23 +2613,9 @@ sk_write_noflush(sock *s)
 
 #ifdef HAVE_LIBSSH
   case SK_SSH_ACTIVE:
-    {
-      switch (sk_ssh_connect(s))
-      {
-	case SSH_OK:
-	  sk_ssh_connected(s);
-	  break;
-
-	case SSH_AGAIN:
-	  return 1;
-
-	case SSH_ERROR:
-	  s->err = ssh_get_error(s->ssh->session);
-	  s->err_hook(s, ssh_get_error_code(s->ssh->session));
-	  break;
-      }
-      return 0;
-    }
+    if (!s->ssh->connect_req && !sk_ssh_schedule(s, SSH_OP_CONNECT))
+      s->err_hook(s, errno);
+    return 0;
 #endif
 
   default:
@@ -2306,36 +2661,136 @@ sk_err(sock *s, int revents)
 void
 sk_dump_all(struct dump_request *dreq)
 {
-  node *n;
-  sock *s;
-
-  RDUMP("Open sockets:\n");
-  WALK_LIST(n, sock_list)
+  struct dump_list_cursor *cursor = dreq->cursor;
+  if (!cursor)
   {
-    s = SKIP_BACK(sock, n, n);
+    RDUMP("Open sockets:\n");
+    cursor = dump_list_start(dreq, &sock_dumps, &sock_list);
+  }
+
+  node *n;
+  while ((n = dump_list_next(dreq, cursor)))
+  {
+    sock *s = SKIP_BACK(sock, n, n);
     RDUMP("%p ", s);
     sk_dump(dreq, &s->r);
   }
+
+  if (dreq->paused)
+    return;
+  dump_list_end(dreq);
   RDUMP("\n");
+}
+
+struct dump_ao_job {
+  struct io_job job;
+  struct dump_request_file output;
+  sock socket;
+  struct iface iface;
+  const void *address;
+  int original_fd;
+};
+
+static void
+dump_ao_work(struct io_job *io)
+{
+  struct dump_ao_job *job = (void *) io;
+  sock *s = &job->socket;
+  struct dump_request *dreq = &job->output.dr;
+  struct ao_info info;
+  if (sk_get_ao_info(s, &info) >= 0)
+  {
+    RDUMP("\n%p", job->address);
+    sk_dump(dreq, &s->r);
+    sk_dump_ao_info(s, job->original_fd, dreq);
+    sk_dump_ao_keys(s, job->original_fd, dreq);
+  }
+
+  close(s->fd);
+  s->fd = -1;
+}
+
+static void
+dump_ao_free(struct io_job *io)
+{
+  struct dump_ao_job *job = (void *) io;
+  if (job->socket.fd >= 0)
+    close(job->socket.fd);
+  xfree(job->output.buffer);
+  xfree(job);
+}
+
+static void
+dump_ao_done(struct io_job *io, void *data)
+{
+  struct dump_ao_job *job = (void *) io;
+  struct dump_request_file *req = data;
+  req->request = NULL;
+  req->capacity = job->output.capacity;
+  req->length = job->output.length;
+  req->buffer = job->output.buffer;
+  job->output.buffer = NULL;
+  req->error = job->output.error;
+  if (!dump_file_submit(req, false, req->error != 0))
+    dump_file_report(req, errno);
 }
 
 void
 sk_dump_ao_all(struct dump_request *dreq)
 {
-  RDUMP("TCP-AO sockets:\n");
-  WALK_LIST_(node, n, sock_list)
+  struct dump_request_file *req = SKIP_BACK(struct dump_request_file, dr, dreq);
+  struct dump_list_cursor *cursor = dreq->cursor;
+  if (!cursor)
+  {
+    RDUMP("TCP-AO sockets:\n");
+    cursor = dump_list_start(dreq, &sock_dumps, &sock_list);
+  }
+
+  node *n;
+  while ((n = dump_list_next(dreq, cursor)))
   {
     sock *s = SKIP_BACK(sock, n, n);
-
-    /* Skip non TCP-AO sockets / not supported */
-    if (sk_get_ao_info(s, &(struct ao_info){}) < 0)
+    if (s->type != SK_TCP && s->type != SK_TCP_ACTIVE && s->type != SK_TCP_PASSIVE)
       continue;
+    int fd = fcntl(s->fd, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0)
+    {
+      req->error = errno;
+      break;
+    }
 
-    RDUMP("\n%p", s);
-    sk_dump(dreq, &s->r);
-    sk_dump_ao_info(s, dreq);
-    sk_dump_ao_keys(s, dreq);
+    struct dump_ao_job *job = xmalloc(sizeof(*job));
+    *job = (struct dump_ao_job) {
+      .job = { .run = dump_ao_work, .done = dump_ao_done, .free = dump_ao_free },
+      .output = { .dr.write = dump_file_write, .buffer = req->buffer,
+                  .capacity = req->capacity, .length = req->length },
+      .socket = { .fd = fd, .type = s->type, .data = s->data,
+                  .af = s->af, .saddr = s->saddr, .daddr = s->daddr,
+                  .sport = s->sport, .dport = s->dport, .tos = s->tos, .ttl = s->ttl },
+      .original_fd = s->fd, .address = s,
+    };
+    if (s->iface)
+    {
+      memcpy(job->iface.name, s->iface->name, sizeof(job->iface.name));
+      job->socket.iface = &job->iface;
+    }
+
+    req->request = io_submit_job(&root_pool, IO_QUEUE_DUMP, &job->job, req);
+    if (!req->request)
+    {
+      req->error = errno;
+      job->output.buffer = NULL;
+      io_dispose_job(IO_QUEUE_DUMP, &job->job);
+      break;
+    }
+
+    req->buffer = NULL;
+    tm_start(req->timeout, 30 S);
+    return;
   }
+
+  if (!dreq->paused)
+    dump_list_end(dreq);
 }
 
 
@@ -2443,13 +2898,6 @@ io_log_dump(struct dump_request *dreq)
 void
 watchdog_sigalrm(int sig UNUSED)
 {
-  /* Update last_time and duration, but skip latency check */
-  config->latency_limit = 0xffffffff;
-  io_update_time();
-
-  debug_safe("Watchdog timer timed out\n");
-
-  /* We want core dump */
   abort();
 }
 
@@ -2514,6 +2962,7 @@ io_init(void)
 }
 
 static int short_loops = 0;
+bool io_loop_running;
 #define SHORT_LOOP_MAX 10
 #define WORK_EVENTS_MAX 10
 
@@ -2528,6 +2977,7 @@ io_loop(void)
   int fdmax = 256;
   struct pollfd *pfd = xmalloc(fdmax * sizeof(struct pollfd));
 
+  io_loop_running = true;
   watchdog_start1();
   for(;;)
     {
@@ -2551,6 +3001,21 @@ io_loop(void)
 	{
 	  pfd[nfds] = (struct pollfd) { .fd = -1 }; /* everything other set to 0 by this */
 	  s = SKIP_BACK(sock, n, n);
+#ifdef HAVE_LIBSSH
+          if (s->type == SK_SSH_ACTIVE || s->type == SK_SSH)
+          {
+            if (!s->ssh->connect_req)
+            {
+              pfd[nfds].fd = s->fd;
+              if (s->type == SK_SSH_ACTIVE || s->ssh->retry_operation)
+                pfd[nfds].events = s->ssh->poll_events;
+              else
+                pfd[nfds].events = (s->rx_hook ? POLLIN : 0) | (s->ttx != s->tpos ? POLLOUT : 0);
+            }
+          }
+          else
+#endif
+          {
 	  if (s->rx_hook)
 	    {
 	      pfd[nfds].fd = s->fd;
@@ -2561,6 +3026,7 @@ io_loop(void)
 	      pfd[nfds].fd = s->fd;
 	      pfd[nfds].events |= POLLOUT;
 	    }
+          }
 	  if (pfd[nfds].fd != -1)
 	    {
 	      s->index = nfds;
@@ -2630,6 +3096,21 @@ io_loop(void)
 		  goto next;
 		}
 
+#ifdef HAVE_LIBSSH
+              if ((s->type == SK_SSH_ACTIVE || s->type == SK_SSH) &&
+                  (pfd[s->index].revents & (POLLIN | POLLOUT)))
+              {
+                enum ssh_worker_operation op = s->type == SK_SSH_ACTIVE ? SSH_OP_CONNECT :
+                  (pfd[s->index].revents & POLLOUT) ? SSH_OP_WRITE : SSH_OP_READ;
+                io_log_event(s->tx_hook, s->data);
+                if (!sk_ssh_schedule(s, op))
+                  s->err_hook(s, errno);
+                if (s == current_sock)
+                  current_sock = sk_next(s);
+                goto next;
+              }
+#endif
+
 	      int e;
 	      int steps;
 
@@ -2679,6 +3160,14 @@ io_loop(void)
 		  current_sock = sk_next(s);
 		  goto next2;
 		}
+
+#ifdef HAVE_LIBSSH
+              if ((s->type == SK_SSH_ACTIVE || s->type == SK_SSH) && s->ssh->connect_req)
+              {
+                current_sock = sk_next(s);
+                goto next2;
+              }
+#endif
 
 	      if (!s->fast_rx && (pfd[s->index].revents & POLLIN) && s->rx_hook)
 		{

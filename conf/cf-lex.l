@@ -37,7 +37,6 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/stat.h>
 
 #define PARSER 1
 
@@ -50,6 +49,7 @@
 #include "conf/cf-parse.tab.h"
 #include "lib/string.h"
 #include "lib/hash.h"
+#include "lib/timer.h"
 
 #include "conf/keywords.h"
 
@@ -81,28 +81,49 @@ linpool *cfg_mem;
 
 int (*cf_read_hook)(byte *buf, unsigned int max, int fd);
 struct include_file_stack *ifs;
-static struct include_file_stack *ifs_head;
+char *cf_text;
 
 #define QUOTED_BUFFER_SIZE  4096
-static BUFFER_(char) quoted_buffer;
-static char quoted_buffer_data[QUOTED_BUFFER_SIZE];
-static inline void quoted_buffer_init(void) {
-  quoted_buffer.used = 0;
-  quoted_buffer.size = QUOTED_BUFFER_SIZE;
-  quoted_buffer.data = quoted_buffer_data;
-}
+struct cf_lexer {
+  void *scanner;
+  struct include_file_stack *head, *current;
+  const char *include_path;
+  const char *include_error;
+  const struct cf_source *include_files;
+  bool include_wildcard;
+  btime deadline;
+  uint actions;
+  BUFFER_(char) quoted;
+  char quoted_data[QUOTED_BUFFER_SIZE];
+};
+#define quoted_buffer (yyextra->quoted)
+#define quoted_buffer_data (yyextra->quoted_data)
+#define quoted_buffer_init() do { \
+  quoted_buffer.used = 0; \
+  quoted_buffer.size = QUOTED_BUFFER_SIZE; \
+  quoted_buffer.data = quoted_buffer_data; \
+} while (0)
 
 #define MAX_INCLUDE_DEPTH 8
 
-#define YY_INPUT(buf,result,max) result = cf_read_hook(buf, max, ifs->fd);
+#define YY_EXTRA_TYPE struct cf_lexer *
+#define YY_DECL static int cf_scan(YYSTYPE *value, yyscan_t yyscanner)
+#define cf_lval (*value)
+#define YY_INPUT(buf,result,max) result = cf_input(buf, max);
 #define YY_NO_UNPUT
 #define YY_FATAL_ERROR(msg) cf_error(msg)
-#define YY_USER_ACTION ifs->chno += yyleng; ifs->toklen = yyleng;
+#define YY_USER_ACTION \
+  if (yyextra->deadline && (++yyextra->actions == 256)) { \
+    yyextra->actions = 0; \
+    if (current_time_now() >= yyextra->deadline) { yyless(0); return CF_LEX_YIELD; } \
+  } \
+  ifs->chno += yyleng; ifs->toklen = yyleng;
 
-static void cf_include(char *arg, int alen);
-static int check_eof(void);
+static int cf_include(char *arg, int alen, void *scanner);
+static int check_eof(void *scanner);
+static int cf_input(void *buf, uint max);
 
-static enum yytokentype cf_lex_symbol(const char *data);
+static enum yytokentype cf_lex_symbol(const char *data, YYSTYPE *value);
 
 %}
 
@@ -110,6 +131,7 @@ static enum yytokentype cf_lex_symbol(const char *data);
 %option noinput
 %option nounput
 %option noreject
+%option reentrant
 
 %x COMMENT CCOMM CLI QUOTED APOSTROPHED INCLUDE
 
@@ -138,9 +160,9 @@ WHITE [ \t]
   if (start == end)
     cf_error("Include with empty argument");
 
-  cf_include(start, end-start);
-
   BEGIN(INITIAL);
+  if (cf_include(start, end-start, yyscanner))
+    return CF_LEX_INCLUDE;
 }
 
 <INCLUDE>["]	        cf_error("Include with empty argument");
@@ -322,12 +344,12 @@ else: {
 <APOSTROPHED>['] {
   BEGIN(INITIAL);
   BUFFER_PUSH(quoted_buffer) = 0;
-  return cf_lex_symbol(quoted_buffer_data);
+  return cf_lex_symbol(quoted_buffer_data, value);
 }
 <APOSTROPHED>.			cf_error("Invalid character in apostrophed symbol");
 
 ({ALPHA}{ALNUM}*) {
-  return cf_lex_symbol(yytext);
+  return cf_lex_symbol(yytext, value);
 }
 
 <CLI>(.|\n) {
@@ -359,7 +381,7 @@ else: {
 
 <QUOTED>.	BUFFER_PUSH(quoted_buffer) = yytext[0];
 
-<INITIAL,COMMENT><<EOF>>	{ if (check_eof()) return END; }
+<INITIAL,COMMENT><<EOF>>	{ if (check_eof(yyscanner)) return END; BEGIN(INITIAL); }
 
 {WHITE}+
 
@@ -427,147 +449,241 @@ push_ifs(struct include_file_stack *old)
   struct include_file_stack *ret;
   ret = cfg_allocz(sizeof(struct include_file_stack));
   ret->lino = 1;
+  ret->fd = -1;
   ret->prev = old;
   return ret;
 }
 
-static struct include_file_stack *
-pop_ifs(struct include_file_stack *old)
+static int
+cf_input(void *buf, uint max)
 {
- yy_delete_buffer(old->buffer);
- close(old->fd);
- return old->prev;
+  if (!ifs->source)
+    return cf_read_hook(buf, max, ifs->fd);
+
+  size_t len = ifs->source->len - ifs->input_pos;
+  if (len > max)
+    len = max;
+  if (len)
+  {
+    memcpy(buf, ifs->source->data + ifs->input_pos, len);
+    ifs->input_pos += len;
+  }
+  return len;
 }
 
 static void
-enter_ifs(struct include_file_stack *new)
+close_ifs(struct include_file_stack *file, yyscan_t yyscanner)
 {
-  if (!new->buffer)
-    {
-      new->fd = open(new->file_name, O_RDONLY);
-      if (new->fd < 0)
-        {
-          ifs = ifs->up;
-	  cf_error("Unable to open included file %s: %m", new->file_name);
-        }
-
-      new->buffer = yy_create_buffer(NULL, YY_BUF_SIZE);
-    }
-
-  yy_switch_to_buffer(new->buffer);
+  if (file->buffer)
+    yy_delete_buffer(file->buffer, yyscanner);
+  if ((file->fd >= 0) && file->up)
+    close(file->fd);
 }
 
-/**
- * cf_lex_unwind - unwind lexer state during error
- *
- * cf_lex_unwind() frees the internal state on IFS stack when the lexical
- * analyzer is terminated by cf_error().
- */
+static void
+enter_ifs(struct include_file_stack *file, yyscan_t yyscanner)
+{
+  if (!file->buffer)
+  {
+    if (!file->source)
+    {
+      file->fd = open(file->file_name, O_RDONLY);
+      if (file->fd < 0)
+      {
+        ifs = file->up;
+        cf_error("Unable to open included file %s: %m", file->file_name);
+      }
+    }
+
+    file->buffer = yy_create_buffer(NULL, YY_BUF_SIZE, yyscanner);
+  }
+
+  yy_switch_to_buffer(file->buffer, yyscanner);
+}
+
+static void
+enter_source(struct include_file_stack *parent, const struct cf_source *source, yyscan_t yyscanner)
+{
+  ifs = push_ifs(parent);
+  ifs->file_name = cfg_strdup(source->name);
+  ifs->depth = parent->depth + 1;
+  ifs->up = parent;
+  ifs->source = source;
+  enter_ifs(ifs, yyscanner);
+}
+
 void
-cf_lex_unwind(void)
+cf_lex_free(struct cf_lexer *lexer)
 {
-  struct include_file_stack *n;
-
-  for (n = ifs; n != ifs_head; n = n->prev)
-    {
-      /* Memory is freed automatically */
-      if (n->buffer)
-	yy_delete_buffer(n->buffer);
-      if (n->fd)
-        close(n->fd);
-    }
-
-  ifs = ifs_head;
-}
-
-static void
-cf_include(char *arg, int alen)
-{
-  struct include_file_stack *base_ifs = ifs;
-  int new_depth, rv, i;
-  char *patt;
-  glob_t g = {};
-
-  new_depth = ifs->depth + 1;
-  if (new_depth > MAX_INCLUDE_DEPTH)
-    cf_error("Max include depth reached");
-
-  /* expand arg to properly handle relative filenames */
-  if (*arg != '/')
-    {
-      int dlen = strlen(ifs->file_name);
-      char *dir = alloca(dlen + 1);
-      patt = alloca(dlen + alen + 2);
-      memcpy(dir, ifs->file_name, dlen + 1);
-      sprintf(patt, "%s/%s", dirname(dir), arg);
-    }
-  else
-    patt = arg;
-
-  /* Skip globbing if there are no wildcards, mainly to get proper
-     response when the included config file is missing */
-  if (!strpbrk(arg, "?*["))
-    {
-      ifs = push_ifs(ifs);
-      ifs->file_name = cfg_strdup(patt);
-      ifs->depth = new_depth;
-      ifs->up = base_ifs;
-      enter_ifs(ifs);
-      return;
-    }
-
-  /* Expand the pattern */
-  rv = glob(patt, GLOB_ERR | GLOB_NOESCAPE, NULL, &g);
-  if (rv == GLOB_ABORTED)
-    cf_error("Unable to match pattern %s: %m", patt);
-  if ((rv != 0) || (g.gl_pathc <= 0))
+  if (!lexer)
     return;
 
-  /*
-   * Now we put all found files to ifs stack in reverse order, they
-   * will be activated and processed in order as ifs stack is popped
-   * by pop_ifs() and enter_ifs() in check_eof().
-   */
-  for(i = g.gl_pathc - 1; i >= 0; i--)
-    {
-      char *fname = g.gl_pathv[i];
-      struct stat fs;
+  for (struct include_file_stack *file = lexer->current; file; file = file->prev)
+    close_ifs(file, lexer->scanner);
 
-      if (stat(fname, &fs) < 0)
-	{
-	  int saved_errno = errno;
-	  char *saved_fname = cfg_strdup(fname);
-	  globfree(&g);
-	  cf_error("Unable to stat included file %s: %M", saved_fname, saved_errno);
-	}
-
-      if (fs.st_mode & S_IFDIR)
-        continue;
-
-      /* Prepare new stack item */
-      ifs = push_ifs(ifs);
-      ifs->file_name = cfg_strdup(fname);
-      ifs->depth = new_depth;
-      ifs->up = base_ifs;
-    }
-
-  globfree(&g);
-  enter_ifs(ifs);
+  yylex_destroy(lexer->scanner);
 }
 
 static int
-check_eof(void)
+cf_include(char *arg, int alen, yyscan_t yyscanner)
 {
-  if (ifs == ifs_head)
-    {
-      /* EOF in main config file */
-      ifs->lino = 1; /* Why this? */
-      return 1;
-    }
+  struct cf_lexer *lexer = yyget_extra(yyscanner);
+  struct include_file_stack *base = ifs;
+  int depth = ifs->depth + 1;
+  const char *pattern = arg;
+  bool wildcard = strpbrk(arg, "?*[") != NULL;
 
-  ifs = pop_ifs(ifs);
-  enter_ifs(ifs);
+  if (depth > MAX_INCLUDE_DEPTH)
+    cf_error("Max include depth reached");
+
+  if (*arg != '/')
+  {
+    size_t dlen = strlen(ifs->file_name);
+    char *dir = tmp_allocu(dlen + 1);
+    memcpy(dir, ifs->file_name, dlen + 1);
+    const char *parent = dirname(dir);
+    if (!parent)
+      cf_error("Unable to resolve included file %s: %m", arg);
+
+    char *combined = tmp_allocu((wildcard ? 3 : 1) * strlen(parent) + alen + 2);
+    char *end = combined;
+    for (; *parent; parent++)
+    {
+      /* Preserve literal parent directory characters in a glob pattern. */
+      if (wildcard && strchr("?*[", *parent))
+      {
+        *end++ = '[';
+        *end++ = *parent;
+        *end++ = ']';
+      }
+      else
+        *end++ = *parent;
+    }
+    *end++ = '/';
+    memcpy(end, arg, alen + 1);
+    pattern = combined;
+  }
+
+  if (lexer->head->source)
+  {
+    lexer->include_path = cfg_strdup(pattern);
+    lexer->include_wildcard = wildcard;
+    return 1;
+  }
+
+  if (!wildcard)
+  {
+    ifs = push_ifs(ifs);
+    ifs->file_name = cfg_strdup(pattern);
+    ifs->depth = depth;
+    ifs->up = base;
+    enter_ifs(ifs, yyscanner);
+    return 0;
+  }
+
+  glob_t matches = {};
+  int result = glob(pattern, GLOB_ERR | GLOB_NOESCAPE, NULL, &matches);
+  if (result && result != GLOB_NOMATCH)
+  {
+    int error = result == GLOB_NOSPACE ? ENOMEM : errno;
+    globfree(&matches);
+    cf_error("Unable to match pattern %s: %M", pattern, error);
+  }
+
+  for (size_t i = matches.gl_pathc; i > 0; i--)
+  {
+    const char *name = matches.gl_pathv[i - 1];
+    struct stat st;
+
+    if (stat(name, &st) < 0)
+    {
+      int error = errno;
+      const char *saved_name = cfg_strdup(name);
+      globfree(&matches);
+      ifs = base;
+      cf_error("Unable to stat included file %s: %M", saved_name, error);
+    }
+    if (S_ISDIR(st.st_mode))
+      continue;
+
+    ifs = push_ifs(ifs);
+    ifs->file_name = cfg_strdup(name);
+    ifs->depth = depth;
+    ifs->up = base;
+  }
+
+  globfree(&matches);
+  if (ifs != base)
+    enter_ifs(ifs, yyscanner);
   return 0;
+}
+
+static int
+check_eof(yyscan_t yyscanner)
+{
+  struct cf_lexer *lexer = yyget_extra(yyscanner);
+  if (ifs == lexer->head)
+  {
+    ifs->lino = 1;
+    return 1;
+  }
+
+  struct include_file_stack *file = ifs;
+  const struct cf_source *next = file->source ? file->source->next : NULL;
+  ifs = file->prev;
+  close_ifs(file, yyscanner);
+  if (next)
+    enter_source(ifs, next, yyscanner);
+  else
+    enter_ifs(ifs, yyscanner);
+  return 0;
+}
+
+const char *
+cf_lex_include_path(struct cf_lexer *lexer, bool *wildcard)
+{
+  *wildcard = lexer->include_wildcard;
+  return lexer->include_path;
+}
+
+void
+cf_lex_include_ready(struct cf_lexer *lexer, const struct cf_source *files, const char *error)
+{
+  lexer->include_path = NULL;
+  lexer->include_files = files;
+  lexer->include_error = error;
+}
+
+void
+cf_lex_activate(struct cf_lexer *lexer, btime deadline)
+{
+  lexer->deadline = deadline;
+  ifs = lexer->current;
+}
+
+void
+cf_lex_suspend(struct cf_lexer *lexer)
+{
+  lexer->current = ifs;
+  ifs = NULL;
+  cf_text = NULL;
+}
+
+int
+cf_lex_next(struct cf_lexer *lexer, YYSTYPE *value)
+{
+  if (lexer->include_error)
+    cf_error("%s", lexer->include_error);
+
+  if (lexer->include_files)
+  {
+    enter_source(ifs, lexer->include_files, lexer->scanner);
+    lexer->include_files = NULL;
+  }
+
+  int token = cf_scan(value, lexer->scanner);
+  cf_text = yyget_text(lexer->scanner);
+  return token;
 }
 
 static inline void cf_swap_soft_scope(struct config *conf);
@@ -689,7 +805,7 @@ cf_default_name(struct config *conf, char *template, int *counter)
 }
 
 static enum yytokentype
-cf_lex_symbol(const char *data)
+cf_lex_symbol(const char *data, YYSTYPE *value)
 {
   /* Have we defined such a symbol? */
   struct symbol *sym = cf_get_symbol(new_config, data);
@@ -716,15 +832,13 @@ cf_lex_symbol(const char *data)
 void f_type_methods_register(void);
 
 /**
- * cf_lex_init - initialize the lexer
+ * cf_lex_create - create a lexer for a configuration or CLI command
  * @is_cli: true if we're going to parse CLI command, false for configuration
  * @c: configuration structure
- *
- * cf_lex_init() initializes the lexical analyzer and prepares it for
- * parsing of a new input.
+ * @source: previously read configuration data, or NULL for synchronous input
  */
-void
-cf_lex_init(int is_cli, struct config *c)
+struct cf_lexer *
+cf_lex_create(int is_cli, struct config *c, const struct cf_source *source)
 {
   if (!global_root_scope_pool)
   {
@@ -744,15 +858,22 @@ cf_lex_init(int is_cli, struct config *c)
     f_type_methods_register();
   }
 
-  ifs_head = ifs = push_ifs(NULL);
+  struct cf_lexer *lexer = cfg_allocz(sizeof(*lexer));
+  ifs = lexer->head = lexer->current = push_ifs(NULL);
+  yyscan_t yyscanner;
+  if (yylex_init_extra(lexer, &yyscanner))
+    die("Cannot allocate configuration lexer: %m");
+  lexer->scanner = yyscanner;
+  struct yyguts_t *yyg = (struct yyguts_t *) yyscanner;
   if (!is_cli)
     {
       ifs->file_name = c->file_name;
       ifs->fd = c->file_fd;
       ifs->depth = 1;
+      ifs->source = source;
     }
 
-  yyrestart(NULL);
+  yyrestart(NULL, yyscanner);
   ifs->buffer = YY_CURRENT_BUFFER;
 
   if (is_cli)
@@ -767,6 +888,8 @@ cf_lex_init(int is_cli, struct config *c)
     c->current_scope->next = config->root_scope;
   else
     c->current_scope->next = global_root_scope;
+
+  return lexer;
 }
 
 /**

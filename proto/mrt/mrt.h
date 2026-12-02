@@ -17,6 +17,7 @@
 #include "lib/event.h"
 #include "lib/hash.h"
 
+u64 mrt_output_dropped(void);
 
 struct mrt_config {
   struct proto_config c;
@@ -70,6 +71,7 @@ struct mrt_table_dump_state {
   linpool *linpool;			/* Temporary linear pool */
   linpool *peer_lp;			/* Linear pool for peer entries in peer_hash */
   buffer buf;				/* Buffer for MRT messages */
+  buffer output;			/* Complete messages for the next write */
 
   HASH(struct mrt_peer_entry) peer_hash; /* Hash for peers to find the index */
 
@@ -90,7 +92,9 @@ struct mrt_table_dump_state {
   u16 entry_count;			/* Number of RIB Entries */
   u32 entry_count_offset;		/* Buffer offset to store entry_count later */
 
-  struct rfile *file;			/* tracking for mrt table dump file */
+  struct io_request *request;
+  timer *io_timeout;
+  int io_error;
   int fd;
 };
 

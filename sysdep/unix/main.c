@@ -22,6 +22,9 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <libgen.h>
+#include <glob.h>
+#include <poll.h>
+#include <stdatomic.h>
 
 #include "nest/bird.h"
 #include "lib/lists.h"
@@ -49,37 +52,32 @@
  */
 
 static void
-async_dump_report(struct dump_request *dr UNUSED, int state, const char *fmt, ...)
-{
-  va_list args;
-  va_start(args, fmt);
-  vlog(((state > 1000) ? L_ERR : L_INFO)[0], fmt, args);
-  va_end(args);
-}
-
-static void
 async_dump_run(struct dump_request *dreq)
 {
-  RDUMP("ASYNC STATE DUMP\n");
+  static void (*const sections[])(struct dump_request *) = {
+    resource_dump, sk_dump_all, if_dump_all, neigh_dump_all,
+    rta_dump_all, rt_dump_all, protos_dump_all,
+  };
 
-  rdump(dreq, &root_pool);
-  sk_dump_all(dreq);
-  // XXXX tm_dump_all();
-  if_dump_all(dreq);
-  neigh_dump_all(dreq);
-  rta_dump_all(dreq);
-  rt_dump_all(dreq);
-  protos_dump_all(dreq);
+  if (!dreq->phase && !dreq->cursor)
+    RDUMP("ASYNC STATE DUMP\n");
 
-  debug("\n");
+  while (dreq->phase < ARRAY_SIZE(sections))
+  {
+    sections[dreq->phase](dreq);
+    if (dreq->paused || dreq->error)
+      return;
+    dreq->phase++;
+
+    if (dreq->phase < ARRAY_SIZE(sections) && dump_yield(dreq, current_time_now()))
+      return;
+  }
 }
 
 void
 async_dump(void)
 {
-  struct dump_request *dr = dump_to_file_init(0);
-  dr->report = async_dump_report;
-  dump_to_file_run(dr, "bird.dump", "async dump", async_dump_run);
+  dump_to_file("bird.dump", "async dump", async_dump_run);
 }
 
 /*
@@ -127,6 +125,11 @@ get_hostname(linpool *lp)
  *	Reading the Configuration
  */
 
+struct config_input {
+  byte *data;
+  size_t len;
+};
+
 #ifdef PATH_IPROUTE_DIR
 
 static inline void
@@ -141,50 +144,71 @@ add_num_const(struct config *conf, char *name, int val, const char *file, const 
   cf_define_symbol(conf, sym, SYM_CONSTANT | T_INT, val, v);
 }
 
-/* the code of read_iproute_table() is based on
-   rtnl_tab_initialize() from iproute2 package */
+static const struct {
+  const char *file, *prefix;
+  uint max;
+} iproute_tables[] = {
+  { PATH_IPROUTE_DIR "/rt_protos", "ipp_", 255 },
+  { PATH_IPROUTE_DIR "/rt_realms", "ipr_", 0xffffffff },
+  { PATH_IPROUTE_DIR "/rt_scopes", "ips_", 255 },
+  { PATH_IPROUTE_DIR "/rt_tables", "ipt_", 0xffffffff },
+};
+static const struct config_input *iproute_inputs;
+
+/* The token handling follows rtnl_tab_initialize() from iproute2. */
 static void
-read_iproute_table(struct config *conf, char *file, char *prefix, uint max)
+read_iproute_table(struct config *conf, uint table)
 {
   char buf[512], namebuf[512];
-  char *name;
-  uint val;
-  FILE *fp;
-
-  strcpy(namebuf, prefix);
-  name = namebuf + strlen(prefix);
-
-  fp = fopen(file, "r");
-  if (!fp)
+  const char *file = iproute_tables[table].file;
+  const char *prefix = iproute_tables[table].prefix;
+  const struct config_input *input = iproute_inputs ? &iproute_inputs[table] : NULL;
+  size_t pos = 0;
+  FILE *fp = input ? NULL : fopen(file, "r");
+  if (!fp && !input)
     return;
 
-  for (uint line = 1; fgets(buf, sizeof(buf), fp); line++)
+  strcpy(namebuf, prefix);
+  char *name = namebuf + strlen(prefix);
+  for (uint line = 1; ; line++)
   {
-    char *p = buf;
+    if (input)
+    {
+      if (pos == input->len)
+        break;
+      size_t len = MIN(sizeof(buf) - 1, input->len - pos);
+      const byte *end = memchr(input->data + pos, '\n', len);
+      if (end)
+        len = end - (input->data + pos) + 1;
+      memcpy(buf, input->data + pos, len);
+      buf[len] = 0;
+      pos += len;
+    }
+    else if (!fgets(buf, sizeof(buf), fp))
+      break;
 
+    char *p = buf;
     while (*p == ' ' || *p == '\t')
       p++;
-
     if (*p == '#' || *p == '\n' || *p == 0)
       continue;
 
-    if (sscanf(p, "0x%x %s\n", &val, name) != 2 &&
-	sscanf(p, "0x%x %s #", &val, name) != 2 &&
-	sscanf(p, "%u %s\n", &val, name) != 2 &&
-	sscanf(p, "%u %s #", &val, name) != 2)
+    uint val;
+    if (sscanf(p, "0x%x %507s", &val, name) != 2 &&
+        sscanf(p, "%u %507s", &val, name) != 2)
+      continue;
+    if (val > iproute_tables[table].max)
       continue;
 
-    if (val > max)
-      continue;
-
-    for(p = name; *p; p++)
-      if ((*p < 'a' || *p > 'z') && (*p < 'A' || *p > 'Z') && (*p < '0' || *p > '9') && (*p != '_'))
-	*p = '_';
+    for (p = name; *p; p++)
+      if ((*p < 'a' || *p > 'z') && (*p < 'A' || *p > 'Z') && (*p < '0' || *p > '9') && *p != '_')
+        *p = '_';
 
     add_num_const(conf, namebuf, val, file, line);
   }
 
-  fclose(fp);
+  if (fp)
+    fclose(fp);
 }
 
 #endif // PATH_IPROUTE_DIR
@@ -212,10 +236,8 @@ sysdep_preconfig(struct config *c)
   c->watchdog_warning = UNIX_DEFAULT_WATCHDOG_WARNING;
 
 #ifdef PATH_IPROUTE_DIR
-  read_iproute_table(c, PATH_IPROUTE_DIR "/rt_protos", "ipp_", 255);
-  read_iproute_table(c, PATH_IPROUTE_DIR "/rt_realms", "ipr_", 0xffffffff);
-  read_iproute_table(c, PATH_IPROUTE_DIR "/rt_scopes", "ips_", 255);
-  read_iproute_table(c, PATH_IPROUTE_DIR "/rt_tables", "ipt_", 0xffffffff);
+  for (uint i = 0; i < ARRAY_SIZE(iproute_tables); i++)
+    read_iproute_table(c, i);
 #endif
 
   cli_preconfig(c);
@@ -263,74 +285,332 @@ read_config(void)
   return conf;
 }
 
-void
-async_config(void)
+struct config_probe {
+  node n;
+  char *name;
+  struct log_config *log;
+  int fd;
+  bool mrt;
+#ifdef KRT_NEXTHOP_OBJECTS
+  bool nexthop;
+  struct krt_config kernel;
+#endif
+};
+
+struct config_source_group {
+  struct config_source_group *next;
+  struct cf_source *files;
+  char error[1024];
+};
+
+/* A job owns its buffers and descriptors until the worker returns, even
+ * when the main loop has already cancelled and freed the load. */
+struct config_job {
+  struct io_job io;
+  atomic_bool cancelled;
+  char *name;
+  bool wildcard;
+  int error;
+  const char *failed_probe;
+  list probes;
+  struct config_source_group *group;
+  struct config_input input;
+#ifdef PATH_IPROUTE_DIR
+  struct config_input iproute[ARRAY_SIZE(iproute_tables)];
+#endif
+};
+
+struct config_load {
+  struct config_job *job;
+  struct io_request *request;
+  cli *client;
+  struct config *prepared;
+  struct cf_parse_context *parser;
+  event *parse_event;
+  timer *timer;
+  btime deadline;
+  struct cf_source root;
+  struct config_source_group *includes;
+  char *name;
+#ifdef PATH_IPROUTE_DIR
+  struct config_input iproute[ARRAY_SIZE(iproute_tables)];
+#endif
+  uint timeout;
+  int type;
+};
+
+static struct config_load *pending_reconfiguration;
+
+static int
+config_job_status(struct config_job *job)
 {
-  struct config *conf;
-
-  config_free_old();
-
-  log(L_INFO "Reconfiguration requested by SIGHUP");
-  if (!unix_read_config(&conf, config_name))
-    {
-      if (conf->err_msg)
-	log(L_ERR "%s:%d:%d %s", conf->err_file_name, conf->err_lino, conf->err_chno, conf->err_msg);
-      else
-	log(L_ERR "Unable to open configuration file %s: %m", config_name);
-      config_free(conf);
-    }
-  else
-    config_commit(conf, RECONFIG_HARD, 0);
+  if (atomic_load_explicit(&job->cancelled, memory_order_relaxed))
+    return ECANCELED;
+  if (current_time_now() >= job->io.deadline)
+    return ETIMEDOUT;
+  return 0;
 }
 
-static struct config *
-cmd_read_config(const char *name)
+static int
+read_config_input(struct config_job *job, const char *path, struct config_input *input)
 {
-  struct config *conf;
+  int error = config_job_status(job);
+  if (error)
+    return error;
 
-  if (!name)
-    name = config_name;
+  int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0)
+    return errno;
 
-  cli_msg(-2, "Reading configuration from %s", name);
-  if (!unix_read_config(&conf, name))
+  struct stat st;
+  if (fstat(fd, &st) < 0)
+  {
+    error = errno;
+    close(fd);
+    return error;
+  }
+
+  bool fifo = S_ISFIFO(st.st_mode);
+  bool fifo_connected = false;
+  struct pollfd ready = { .fd = fd, .events = POLLIN };
+  size_t size = 0;
+  while (!(error = config_job_status(job)))
+  {
+    if (input->len == size)
     {
-      if (conf->err_msg)
-	cli_msg(8002, "%s:%d:%d %s", conf->err_file_name, conf->err_lino, conf->err_chno, conf->err_msg);
-      else
-	cli_msg(8002, "%s: %m", name);
-      config_free(conf);
-      conf = NULL;
+      if (size > SIZE_MAX / 2)
+      {
+        error = EFBIG;
+        break;
+      }
+
+      size = size ? 2 * size : 32768;
+      byte *buf = realloc(input->data, size);
+      if (!buf)
+      {
+        error = ENOMEM;
+        break;
+      }
+      input->data = buf;
     }
 
-  return conf;
-}
-
-void
-cmd_check_config(const char *name)
-{
-  if (cli_access_restricted())
-    return;
-
-  struct config *conf = cmd_read_config(name);
-  if (!conf)
-    return;
-
-  cli_msg(20, "Configuration OK");
-  config_free(conf);
+    ssize_t n = read(fd, input->data + input->len, MIN(size - input->len, 32768));
+    if (n > 0)
+    {
+      input->len += n;
+      fifo_connected = true;
+    }
+    else if (!n && (!fifo || fifo_connected))
+      break;
+    else if (fifo && (!n || errno == EAGAIN || errno == EWOULDBLOCK))
+    {
+      /* A nonblocking FIFO reports EOF while it is waiting for its first writer. */
+      fifo_connected |= n < 0;
+      if (poll(&ready, 1, 20) > 0)
+        fifo_connected |= !!(ready.revents & POLLHUP);
+    }
+    else if (errno != EINTR)
+    {
+      error = errno;
+      break;
+    }
+  }
+  close(fd);
+  return error;
 }
 
 static void
-cmd_reconfig_msg(int r)
+config_load_run(struct io_job *io)
+{
+  struct config_job *job = (void *) io;
+  job->error = read_config_input(job, job->name, &job->input);
+
+#ifdef PATH_IPROUTE_DIR
+  if (!job->error)
+    for (uint i = 0; i < ARRAY_SIZE(iproute_tables); i++)
+    {
+      struct config_input *input = &job->iproute[i];
+      if (read_config_input(job, iproute_tables[i].file, input))
+      {
+        free(input->data);
+        *input = (struct config_input) {};
+      }
+    }
+#endif
+}
+
+static void
+config_source_group_free(struct config_source_group *group)
+{
+  if (!group)
+    return;
+
+  while (group->files)
+  {
+    struct cf_source *file = group->files;
+    group->files = file->next;
+    free((void *) file->data);
+    xfree(file);
+  }
+  xfree(group);
+}
+
+static bool
+config_include_read(struct config_job *job, struct cf_source **tail, const char *name)
+{
+  struct config_source_group *group = job->group;
+  if (job->wildcard)
+  {
+    struct stat st;
+    if (stat(name, &st) < 0)
+    {
+      bsnprintf(group->error, sizeof(group->error),
+                "Unable to stat included file %s: %m", name);
+      return false;
+    }
+    if (S_ISDIR(st.st_mode))
+      return true;
+  }
+
+  struct config_input input = {};
+  int error = read_config_input(job, name, &input);
+  if (error)
+  {
+    free(input.data);
+    bsnprintf(group->error, sizeof(group->error),
+              "Unable to read included file %s: %M", name, error);
+    return false;
+  }
+
+  size_t name_size = strlen(name) + 1;
+  struct cf_source *file = xmalloc(sizeof(*file) + name_size);
+  char *file_name = (void *) (file + 1);
+  memcpy(file_name, name, name_size);
+  *file = (struct cf_source) { .name = file_name, .data = input.data, .len = input.len };
+  *tail = file;
+  return true;
+}
+
+static void
+config_include_run(struct io_job *io)
+{
+  struct config_job *job = (void *) io;
+  struct config_source_group *group = job->group;
+  if (!job->wildcard)
+  {
+    config_include_read(job, &group->files, job->name);
+    return;
+  }
+
+  glob_t matches = {};
+  int result = glob(job->name, GLOB_ERR | GLOB_NOESCAPE, NULL, &matches);
+  if (result && result != GLOB_NOMATCH)
+    bsnprintf(group->error, sizeof(group->error), "Unable to match pattern %s: %M",
+              job->name, result == GLOB_NOSPACE ? ENOMEM : errno);
+
+  struct cf_source **tail = &group->files;
+  for (size_t i = 0; i < matches.gl_pathc && !group->error[0]; i++)
+  {
+    if (config_job_status(job) || !config_include_read(job, tail, matches.gl_pathv[i]))
+      break;
+    if (*tail)
+      tail = &(*tail)->next;
+  }
+  globfree(&matches);
+}
+
+static void
+config_include_done(struct io_job *io, void *data)
+{
+  struct config_job *job = (void *) io;
+  struct config_load *load = data;
+  struct config_source_group *group = job->group;
+  job->group = NULL;
+  group->next = load->includes;
+  load->includes = group;
+  load->job = NULL;
+  load->request = NULL;
+
+  config_include_ready(load->parser, group->files, group->error[0] ? group->error : NULL);
+  ev_schedule_work(load->parse_event);
+}
+
+static void
+config_job_free(struct io_job *io)
+{
+  struct config_job *job = (void *) io;
+  config_source_group_free(job->group);
+  free(job->input.data);
+#ifdef PATH_IPROUTE_DIR
+  for (uint i = 0; i < ARRAY_SIZE(iproute_tables); i++)
+    free(job->iproute[i].data);
+#endif
+  struct config_probe *probe;
+  WALK_LIST_FIRST(probe, job->probes)
+  {
+    rem_node(&probe->n);
+    if (probe->fd >= 0)
+      close(probe->fd);
+    xfree(probe->name);
+    xfree(probe);
+  }
+  xfree(job->name);
+  xfree(job);
+}
+
+static struct config_job *
+config_job_new(const char *name, void (*run)(struct io_job *), void (*done)(struct io_job *, void *))
+{
+  struct config_job *job = xmalloc(sizeof(*job));
+  *job = (struct config_job) {
+    .io = { .run = run, .done = done, .free = config_job_free },
+    .name = xstrdup(name),
+  };
+  atomic_init(&job->cancelled, false);
+  init_list(&job->probes);
+  return job;
+}
+
+static int
+config_job_submit(struct config_load *load, struct config_job *job)
+{
+  job->io.deadline = load->deadline;
+  load->request = io_submit_job(&root_pool, IO_QUEUE_CONFIG, &job->io, load);
+  if (load->request)
+  {
+    load->job = job;
+    return 0;
+  }
+
+  int error = errno;
+  config_job_free(&job->io);
+  return error;
+}
+
+static int
+config_include_submit(struct config_load *load)
+{
+  bool wildcard;
+  const char *pattern = config_include_path(load->parser, &wildcard);
+  struct config_job *job = config_job_new(pattern, config_include_run, config_include_done);
+  job->group = xmalloc(sizeof(*job->group));
+  *job->group = (struct config_source_group) {};
+  job->wildcard = wildcard;
+  return config_job_submit(load, job);
+}
+
+static void
+cmd_reconfig_msg(cli *c, int r)
 {
   switch (r)
     {
-    case CONF_DONE:	cli_msg( 3, "Reconfigured"); break;
-    case CONF_PROGRESS: cli_msg( 4, "Reconfiguration in progress"); break;
-    case CONF_QUEUED:	cli_msg( 5, "Reconfiguration already in progress, queueing new config"); break;
-    case CONF_UNQUEUED:	cli_msg(17, "Reconfiguration already in progress, removing queued config"); break;
-    case CONF_CONFIRM:	cli_msg(18, "Reconfiguration confirmed"); break;
-    case CONF_SHUTDOWN:	cli_msg( 6, "Reconfiguration ignored, shutting down"); break;
-    case CONF_NOTHING:	cli_msg(19, "Nothing to do"); break;
+    case CONF_DONE:	cli_printf(c,  3, "Reconfigured"); break;
+    case CONF_PROGRESS: cli_printf(c,  4, "Reconfiguration in progress"); break;
+    case CONF_QUEUED:	cli_printf(c,  5, "Reconfiguration already in progress, queueing new config"); break;
+    case CONF_UNQUEUED:	cli_printf(c, 17, "Reconfiguration already in progress, removing queued config"); break;
+    case CONF_CONFIRM:	cli_printf(c, 18, "Reconfiguration confirmed"); break;
+    case CONF_SHUTDOWN:	cli_printf(c,  6, "Reconfiguration ignored, shutting down"); break;
+    case CONF_NOTHING:	cli_printf(c, 19, "Nothing to do"); break;
     default:		break;
     }
 }
@@ -349,27 +629,431 @@ cmd_reconfig_undo_notify(void)
     }
 }
 
+static int
+config_preflight_open(struct config_job *job, const char *name)
+{
+  int error;
+  while (!(error = config_job_status(job)))
+  {
+    int fd = open(name, O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK | O_CLOEXEC, 0666);
+    if (fd >= 0)
+    {
+      if (fcntl(fd, F_SETFL, O_APPEND) >= 0)
+        return fd;
+
+      error = errno;
+      close(fd);
+      break;
+    }
+
+    error = errno;
+    struct stat st;
+    if ((error != ENXIO) || (stat(name, &st) < 0) || !S_ISFIFO(st.st_mode))
+      break;
+
+    poll(NULL, 0, 20);
+  }
+  return -error;
+}
+
+static void
+config_preflight_run(struct io_job *io)
+{
+  struct config_job *job = (void *) io;
+  struct config_probe *probe;
+  WALK_LIST(probe, job->probes)
+  {
+    if ((job->error = config_job_status(job)))
+      return;
+
+#ifdef KRT_NEXTHOP_OBJECTS
+    if (probe->nexthop)
+    {
+      int err = krt_nh_check_config(&probe->kernel);
+      if (!err)
+        continue;
+      job->error = -err;
+    }
+    else
+#endif
+    {
+      int fd = config_preflight_open(job, probe->name);
+      if (fd >= 0)
+      {
+        probe->fd = fd;
+        continue;
+      }
+      job->error = -fd;
+    }
+    job->failed_probe = probe->name;
+    return;
+  }
+}
+
+static struct config_probe *
+config_probe_add(struct config_job *job, const char *name)
+{
+  struct config_probe *probe = xmalloc(sizeof(*probe));
+  *probe = (struct config_probe) { .name = xstrdup(name), .fd = -1 };
+  add_tail(&job->probes, &probe->n);
+  return probe;
+}
+
+static void config_preflight_done(struct io_job *io, void *data);
+
+/* A zero return can mean either an empty preflight or a queued job. */
+static int
+config_preflight_start(struct config_load *load)
+{
+  struct config *conf = load->prepared;
+  struct config_job *job = config_job_new(load->name, config_preflight_run, config_preflight_done);
+  job->io.dispose_in_worker = true;
+
+  struct log_config *l;
+  WALK_LIST(l, conf->logfiles)
+    if (l->filename)
+      config_probe_add(job, l->filename)->log = l;
+
+  if (conf->mrtdump_path)
+    config_probe_add(job, conf->mrtdump_path)->mrt = true;
+
+#ifdef KRT_NEXTHOP_OBJECTS
+  struct proto_config *pc;
+  WALK_LIST(pc, conf->protos)
+    if (pc->protocol == &proto_unix_kernel)
+    {
+      struct krt_config *k = (void *) pc;
+      if (k->sys.nh_first)
+      {
+        struct config_probe *probe = config_probe_add(job, pc->name);
+        probe->nexthop = true;
+        probe->kernel.sys = k->sys;
+      }
+    }
+#endif
+
+  if (EMPTY_LIST(job->probes))
+  {
+    config_job_free(&job->io);
+    return 0;
+  }
+
+  return config_job_submit(load, job);
+}
+
+static void
+config_preflight_adopt(struct config_job *job, struct config *conf)
+{
+  struct config_probe *probe;
+  WALK_LIST(probe, job->probes)
+  {
+    if (probe->fd < 0)
+      continue;
+    struct rfile *f = rf_fdopen(conf->pool, probe->fd, "a");
+    if (!f)
+    {
+      job->failed_probe = probe->name;
+      job->error = errno;
+      return;
+    }
+    if (probe->mrt)
+      conf->mrtdump_file = probe->fd;
+    else
+    {
+      probe->log->rf = f;
+      probe->log->fh = rf_file(f);
+    }
+    probe->fd = -1;
+  }
+}
+
+static void
+config_load_release_parser(struct config_load *load)
+{
+  rfree(load->parse_event);
+  load->parse_event = NULL;
+  config_parse_release(load->parser);
+  load->parser = NULL;
+
+  while (load->includes)
+  {
+    struct config_source_group *group = load->includes;
+    load->includes = group->next;
+    config_source_group_free(group);
+  }
+  free((void *) load->root.data);
+  load->root.data = NULL;
+#ifdef PATH_IPROUTE_DIR
+  for (uint i = 0; i < ARRAY_SIZE(iproute_tables); i++)
+  {
+    free(load->iproute[i].data);
+    load->iproute[i].data = NULL;
+  }
+#endif
+}
+
+static void
+config_load_finish(struct config_load *load, bool discard)
+{
+  cli *c = load->client;
+  struct config *conf = load->prepared;
+
+  if (pending_reconfiguration == load)
+    pending_reconfiguration = NULL;
+  if (load->job)
+  {
+    atomic_store_explicit(&load->job->cancelled, true, memory_order_relaxed);
+    rfree(load->request);
+  }
+  rfree(load->timer);
+  config_load_release_parser(load);
+
+  if (c)
+  {
+    c->waiting = false;
+    c->cleanup = NULL;
+    c->rover = NULL;
+  }
+
+  if (!discard && load->type == RECONFIG_NONE)
+  {
+    if (c)
+      cli_printf(c, 20, "Configuration OK");
+    discard = true;
+  }
+
+  if (discard)
+    config_free(conf);
+  else
+  {
+    config_free_old();
+    int r = config_commit(conf, load->type, load->timeout);
+    if (c)
+    {
+      if (r >= 0 && load->timeout)
+      {
+        cmd_reconfig_stored_cli = c;
+        cli_printf(c, -22, "Undo scheduled in %d s", load->timeout);
+      }
+      cmd_reconfig_msg(c, r);
+    }
+  }
+
+  if (c)
+    cli_write_trigger(c);
+
+  xfree(load->name);
+  xfree(load);
+}
+
+static void
+config_load_error(struct config_load *load, const char *name, int error)
+{
+  if (load->client)
+    cli_printf(load->client, 8002, "Unable to prepare %s: %M", name, error);
+  else
+    log(L_ERR "Unable to prepare %s: %M", name, error);
+  config_load_finish(load, true);
+}
+
+static void
+config_load_expired(timer *t)
+{
+  struct config_load *load = t->data;
+  config_load_error(load, load->name, ETIMEDOUT);
+}
+
+static bool
+config_load_check_deadline(struct config_load *load)
+{
+  if (current_time_now() < load->deadline)
+    return true;
+  config_load_expired(load->timer);
+  return false;
+}
+
+static void
+config_preflight_done(struct io_job *io, void *data)
+{
+  struct config_job *job = (void *) io;
+  struct config_load *load = data;
+  load->request = NULL;
+  load->job = NULL;
+  if (!config_load_check_deadline(load))
+    return;
+
+  if (!job->error)
+    config_preflight_adopt(job, load->prepared);
+  if (job->error)
+    config_load_error(load, job->failed_probe ?: load->name, job->error);
+  else
+    config_load_finish(load, false);
+}
+
+static void
+config_load_parse(void *data)
+{
+  struct config_load *load = data;
+  struct config *conf = load->prepared;
+  if (!config_load_check_deadline(load))
+    return;
+
+#ifdef PATH_IPROUTE_DIR
+  iproute_inputs = load->iproute;
+#endif
+  enum cf_parse_result result = config_parse_step(load->parser);
+#ifdef PATH_IPROUTE_DIR
+  iproute_inputs = NULL;
+#endif
+
+  if (result == CF_PARSE_YIELD)
+  {
+    ev_schedule_work(load->parse_event);
+    return;
+  }
+
+  if (result == CF_PARSE_INCLUDE)
+  {
+    int error = config_include_submit(load);
+    if (error)
+    {
+      bool wildcard;
+      const char *path = config_include_path(load->parser, &wildcard);
+      config_load_error(load, path, error);
+    }
+    return;
+  }
+
+  if (result == CF_PARSE_ERROR)
+  {
+    if (load->client)
+      cli_printf(load->client, 8002, "%s:%d:%d %s", conf->err_file_name, conf->err_lino, conf->err_chno, conf->err_msg);
+    else
+      log(L_ERR "%s:%d:%d %s", conf->err_file_name, conf->err_lino, conf->err_chno, conf->err_msg);
+    config_load_finish(load, true);
+    return;
+  }
+
+  if (!config_load_check_deadline(load))
+    return;
+
+  config_load_release_parser(load);
+  int error = config_preflight_start(load);
+  if (error)
+    config_load_error(load, load->name, error);
+  else if (!load->request)
+    config_load_finish(load, false);
+}
+
+static void
+config_load_done(struct io_job *io, void *data)
+{
+  struct config_job *job = (void *) io;
+  struct config_load *load = data;
+  load->request = NULL;
+  load->job = NULL;
+  if (!config_load_check_deadline(load))
+    return;
+  if (job->error)
+  {
+    config_load_error(load, load->name, job->error);
+    return;
+  }
+
+  load->prepared = config_alloc(load->name);
+  load->prepared->file_fd = -1;
+  load->root = (struct cf_source) {
+    .name = load->name, .data = job->input.data, .len = job->input.len,
+  };
+  job->input.data = NULL;
+#ifdef PATH_IPROUTE_DIR
+  memcpy(load->iproute, job->iproute, sizeof(load->iproute));
+  memset(job->iproute, 0, sizeof(job->iproute));
+#endif
+  load->parser = config_parse_context(load->prepared, &load->root);
+  load->parse_event = ev_new_init(&root_pool, config_load_parse, load);
+  ev_schedule_work(load->parse_event);
+}
+
+static void
+config_load_disconnect(cli *c)
+{
+  struct config_load *load = c->rover;
+  load->client = NULL;
+  if (load->type == RECONFIG_NONE)
+    config_load_finish(load, true);
+}
+
+/* This bounds runtime file loading independently of the requested undo timer. */
+#define CONFIG_LOAD_TIMEOUT (30 S)
+
+static void
+config_load_submit(cli *c, const char *name, int type, uint timeout)
+{
+  name = name ?: config_name;
+  struct config_load *load = xmalloc(sizeof(*load));
+  *load = (struct config_load) {
+    .client = c,
+    .name = xstrdup(name),
+    .type = type,
+    .timeout = timeout,
+    .deadline = current_time_now() + CONFIG_LOAD_TIMEOUT,
+  };
+
+  struct config_job *job = config_job_new(name, config_load_run, config_load_done);
+  int error = config_job_submit(load, job);
+  if (error)
+  {
+    if (c)
+      cli_printf(c, 8002, "Unable to queue configuration %s: %M", name, error);
+    else
+      log(L_ERR "Unable to queue configuration %s: %M", name, error);
+    xfree(load->name);
+    xfree(load);
+    return;
+  }
+
+  load->timer = tm_new_init(&root_pool, config_load_expired, load, 0, 0);
+  tm_set(load->timer, load->deadline);
+  if (type != RECONFIG_NONE)
+  {
+    struct config_load *old = pending_reconfiguration;
+    if (old)
+    {
+      if (old->client)
+        cli_printf(old->client, 8002, "Reconfiguration superseded by a newer request");
+      config_load_finish(old, true);
+    }
+    pending_reconfiguration = load;
+  }
+  if (c)
+  {
+    c->waiting = true;
+    c->cleanup = config_load_disconnect;
+    c->rover = load;
+    cli_printf(c, -2, "Reading configuration from %s", name);
+  }
+}
+
+void
+async_config(void)
+{
+  log(L_INFO "Reconfiguration requested by SIGHUP");
+  config_load_submit(NULL, config_name, RECONFIG_HARD, 0);
+}
+
+void
+cmd_check_config(const char *name)
+{
+  if (!cli_access_restricted())
+    config_load_submit(this_cli, name, RECONFIG_NONE, 0);
+}
+
 void
 cmd_reconfig(const char *name, int type, uint timeout)
 {
-  if (cli_access_restricted())
-    return;
-
-  config_free_old();
-
-  struct config *conf = cmd_read_config(name);
-  if (!conf)
-    return;
-
-  int r = config_commit(conf, type, timeout);
-
-  if ((r >= 0) && (timeout > 0))
-    {
-      cmd_reconfig_stored_cli = this_cli;
-      cli_msg(-22, "Undo scheduled in %d s", timeout);
-    }
-
-  cmd_reconfig_msg(r);
+  if (!cli_access_restricted())
+    config_load_submit(this_cli, name, type, timeout);
 }
 
 void
@@ -379,7 +1063,7 @@ cmd_reconfig_confirm(void)
     return;
 
   int r = config_confirm();
-  cmd_reconfig_msg(r);
+  cmd_reconfig_msg(this_cli, r);
 }
 
 void
@@ -391,7 +1075,7 @@ cmd_reconfig_undo(void)
   cli_msg(-21, "Undo requested");
 
   int r = config_undo();
-  cmd_reconfig_msg(r);
+  cmd_reconfig_msg(this_cli, r);
 }
 
 void
@@ -638,7 +1322,7 @@ cli_preconfig(struct config *c)
   if (!main_control_socket_config)
     return;
 
-  struct cli_config *ccf = mb_alloc(cli_pool, sizeof *ccf);
+  struct cli_config *ccf = lp_alloc(c->mem, sizeof *ccf);
   memcpy(ccf, main_control_socket_config, sizeof *ccf);
   ccf->n = (struct cli_config_node) {};
   ccf->config = c;
@@ -751,13 +1435,30 @@ async_shutdown(void)
   order_shutdown(0);
 }
 
+static void
+shutdown_wait_for_log(timer *t)
+{
+  btime *deadline = t->data;
+  if (log_writer_pending() && current_time_now() < *deadline)
+  {
+    tm_start(t, 10 MS);
+    return;
+  }
+
+  exit(0);
+}
+
 void
 sysdep_shutdown_done(void)
 {
+  static btime log_deadline;
+
   unlink_pid_file();
   cli_deafen(main_control_socket);
   log_msg(L_FATAL "Shutdown completed");
-  exit(0);
+  log_deadline = current_time_now() + 500 MS;
+  timer *wait = tm_new_init(&root_pool, shutdown_wait_for_log, &log_deadline, 0, 0);
+  shutdown_wait_for_log(wait);
 }
 
 void
@@ -1080,6 +1781,7 @@ main(int argc, char **argv)
   write_pid_file();
 
   signal_init();
+  log_writer_start();
 
   config_commit(conf, RECONFIG_HARD, 0);
 

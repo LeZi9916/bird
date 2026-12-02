@@ -26,7 +26,10 @@ struct ssh_sock {
     const char *subsystem;		/* (Optional) Name of SSH subsytem */
     ssh_session session;		/* Internal */
     ssh_channel channel;		/* Internal */
-    struct io_request *connect_req;	/* Initial connection in a worker */
+    struct io_request *connect_req;	/* Active operation in a worker */
+    char error_message[256];
+    short poll_events;			/* Readiness needed for the next SSH step */
+    byte retry_operation;		/* Operation waiting for socket readiness */
     void (*connect_hook)(struct birdsock *);	/* TCP socket is ready for SSH handshake */
     int state;				/* Internal */
 #define SK_SSH_CONNECT		0	/* Start state */
@@ -148,8 +151,8 @@ int sk_add_ao_key(sock *s, ip_addr prefix, int pxlen, struct iface *ifa, const s
 int sk_delete_ao_key(sock *s, ip_addr prefix, int pxlen, struct iface *ifa, const struct ao_key *key, const struct ao_key *current, const struct ao_key *rnext);
 int sk_set_rnext_ao_key(sock *s, const struct ao_key *key);
 int sk_check_ao_keys(sock *s, const struct ao_key **keys, int num, const char *name);
-void sk_dump_ao_info(sock *s, struct dump_request *dreq);
-void sk_dump_ao_keys(sock *s, struct dump_request *dreq);
+void sk_dump_ao_info(sock *s, int fd, struct dump_request *dreq);
+void sk_dump_ao_keys(sock *s, int fd, struct dump_request *dreq);
 
 int sk_set_ipv6_checksum(sock *s, int offset);
 int sk_set_icmp6_filter(sock *s, int p1, int p2);

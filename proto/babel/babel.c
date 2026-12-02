@@ -129,7 +129,7 @@ babel_get_source(struct babel_proto *p, struct babel_entry *e, u64 router_id,
 }
 
 static void
-babel_expire_sources(struct babel_proto *p UNUSED, struct babel_entry *e)
+babel_expire_sources(struct babel_proto *p, struct babel_entry *e)
 {
   struct babel_source *n, *nx;
   btime now_ = current_time();
@@ -138,6 +138,8 @@ babel_expire_sources(struct babel_proto *p UNUSED, struct babel_entry *e)
   {
     if (n->expires && n->expires <= now_)
     {
+      if (p->p.dumps)
+	proto_dump_remove(&p->p, &n->n);
       rem_node(NODE n);
       SL_FREE(p->source_slab, n);
     }
@@ -184,11 +186,13 @@ babel_retract_route(struct babel_proto *p, struct babel_route *r)
 }
 
 static void
-babel_flush_route(struct babel_proto *p UNUSED, struct babel_route *r)
+babel_flush_route(struct babel_proto *p, struct babel_route *r)
 {
   DBG("Babel: Flush route %N router_id %lR neigh %I\n",
       r->e->n.addr, r->router_id, r->neigh->addr);
 
+  if (p->p.dumps)
+    proto_dump_remove(&p->p, &r->n);
   rem_node(NODE r);
   rem_node(&r->neigh_route);
 
@@ -284,6 +288,8 @@ loop:
     if (!e->valid && EMPTY_LIST(e->routes) && EMPTY_LIST(e->sources) && EMPTY_LIST(e->requests))
     {
       FIB_ITERATE_PUT(&fit);
+      if (p->p.dumps)
+	proto_dump_remove(&p->p, e);
       fib_delete(rtable, e);
       goto loop;
     }
@@ -484,6 +490,8 @@ babel_flush_neighbor(struct babel_proto *p, struct babel_neighbor *nbr)
   }
 
   nbr->ifa = NULL;
+  if (p->p.dumps)
+    proto_dump_remove(&p->p, &nbr->n);
   rem_node(NODE nbr);
   mb_free(nbr);
 }
@@ -1955,6 +1963,8 @@ babel_remove_iface(struct babel_proto *p, struct babel_iface *ifa)
   WALK_LIST_FIRST(n, ifa->neigh_list)
     babel_flush_neighbor(p, n);
 
+  if (p->p.dumps)
+    proto_dump_remove(&p->p, &ifa->n);
   rem_node(NODE ifa);
 
   rfree(ifa->pool); /* contains ifa itself, locks, socket, etc */
@@ -2124,25 +2134,6 @@ babel_dump_route(struct dump_request *dreq, struct babel_route *r)
 }
 
 static void
-babel_dump_entry(struct dump_request *dreq, struct babel_entry *e)
-{
-  struct babel_source *s;
-  struct babel_route *r;
-
-  RDUMP("Babel: Entry %N:\n", e->n.addr);
-
-  WALK_LIST(s,e->sources)
-  { RDUMP(" "); babel_dump_source(dreq, s); }
-
-  WALK_LIST(r,e->routes)
-  {
-    RDUMP(" ");
-    if (r == e->selected) RDUMP("*");
-    babel_dump_route(dreq, r);
-  }
-}
-
-static void
 babel_dump_neighbor(struct dump_request *dreq, struct babel_neighbor *n)
 {
   RDUMP("Neighbor %I txcost %d hello_map %x next seqno %d expires %t/%t\n",
@@ -2154,38 +2145,165 @@ babel_dump_neighbor(struct dump_request *dreq, struct babel_neighbor *n)
 static void
 babel_dump_iface(struct dump_request *dreq, struct babel_iface *ifa)
 {
-  struct babel_neighbor *n;
-
   RDUMP("Babel: Interface %s addr %I rxcost %d type %d hello seqno %d intervals %t %t",
 	ifa->ifname, ifa->addr, ifa->cf->rxcost, ifa->cf->type, ifa->hello_seqno,
 	ifa->cf->hello_interval, ifa->cf->update_interval);
   RDUMP(" next hop v4 %I next hop v6 %I\n", ifa->next_hop_ip4, ifa->next_hop_ip6);
+}
 
-  WALK_LIST(n, ifa->neigh_list)
-  { RDUMP(" "); babel_dump_neighbor(dreq, n); }
+struct babel_dump_cursor {
+  struct fib *fib;
+  struct fib_iterator iter;
+  struct babel_entry *entry;
+  node *iface, *neighbor, *source, *route;
+};
+
+static void
+babel_dump_free(void *data)
+{
+  struct babel_dump_cursor *cursor = data;
+  if (cursor->fib)
+    FIB_ITERATE_UNLINK(&cursor->iter, cursor->fib);
+  mb_free(cursor);
+}
+
+static void
+babel_dump_remove(void *data, const void *object)
+{
+  struct babel_dump_cursor *cursor = data;
+  if (cursor->iface == object)
+  {
+    cursor->iface = cursor->iface->next;
+    cursor->neighbor = NULL;
+  }
+  else if (cursor->neighbor == object)
+    cursor->neighbor = cursor->neighbor->next;
+  else if (cursor->entry == object)
+  {
+    cursor->entry = NULL;
+    cursor->source = NULL;
+    cursor->route = NULL;
+  }
+  else if (cursor->source == object)
+    cursor->source = cursor->source->next;
+  else if (cursor->route == object)
+    cursor->route = cursor->route->next;
+}
+
+static bool
+babel_dump_entry(struct dump_request *dreq, struct babel_dump_cursor *cursor, struct babel_entry *e)
+{
+  if (!cursor->entry)
+  {
+    if (dump_yield(dreq, current_time_now()))
+      return false;
+
+    RDUMP("Babel: Entry %N:\n", e->n.addr);
+    cursor->entry = e;
+    cursor->source = HEAD(e->sources);
+    cursor->route = HEAD(e->routes);
+  }
+
+  while (NODE_VALID(cursor->source))
+  {
+    if (dump_yield(dreq, current_time_now()))
+      return false;
+
+    node *n = cursor->source;
+    cursor->source = n->next;
+    RDUMP(" ");
+    babel_dump_source(dreq, SKIP_BACK(struct babel_source, n, n));
+  }
+
+  while (NODE_VALID(cursor->route))
+  {
+    if (dump_yield(dreq, current_time_now()))
+      return false;
+
+    node *n = cursor->route;
+    cursor->route = n->next;
+    struct babel_route *r = SKIP_BACK(struct babel_route, n, n);
+    RDUMP(" ");
+    if (r == e->selected)
+      RDUMP("*");
+    babel_dump_route(dreq, r);
+  }
+
+  cursor->entry = NULL;
+  cursor->source = NULL;
+  cursor->route = NULL;
+  return true;
 }
 
 static void
 babel_dump(struct proto *P, struct dump_request *dreq)
 {
   struct babel_proto *p = (struct babel_proto *) P;
-  struct babel_iface *ifa;
-
-  RDUMP("Babel: router id %lR update seqno %d\n", p->router_id, p->update_seqno);
-
-  WALK_LIST(ifa, p->interfaces)
-    babel_dump_iface(dreq, ifa);
-
-  FIB_WALK(&p->ip4_rtable, struct babel_entry, e)
+  struct babel_dump_cursor *cursor = dreq->cursor;
+  if (!cursor)
   {
-    babel_dump_entry(dreq, e);
+    RDUMP("Babel: router id %lR update seqno %d\n", p->router_id, p->update_seqno);
+    cursor = dreq->cursor = mb_allocz(&root_pool, sizeof(*cursor));
+    dreq->free_cursor = babel_dump_free;
+    cursor->iface = HEAD(p->interfaces);
   }
-  FIB_WALK_END;
-  FIB_WALK(&p->ip6_rtable, struct babel_entry, e)
+
+  if (!cursor->fib)
   {
-    babel_dump_entry(dreq, e);
+    while (NODE_VALID(cursor->iface))
+    {
+      struct babel_iface *ifa = SKIP_BACK(struct babel_iface, n, cursor->iface);
+      if (!cursor->neighbor)
+      {
+	if (dump_yield(dreq, current_time_now()))
+	  return;
+
+	babel_dump_iface(dreq, ifa);
+	cursor->neighbor = HEAD(ifa->neigh_list);
+      }
+
+      while (NODE_VALID(cursor->neighbor))
+      {
+	if (dump_yield(dreq, current_time_now()))
+	  return;
+
+	node *n = cursor->neighbor;
+	cursor->neighbor = n->next;
+	RDUMP(" ");
+	babel_dump_neighbor(dreq, SKIP_BACK(struct babel_neighbor, n, n));
+      }
+
+      cursor->iface = cursor->iface->next;
+      cursor->neighbor = NULL;
+    }
+
+    cursor->fib = &p->ip4_rtable;
+    FIB_ITERATE_INIT(&cursor->iter, cursor->fib);
   }
-  FIB_WALK_END;
+
+  for (;;)
+  {
+    FIB_ITERATE_START(cursor->fib, &cursor->iter, struct babel_entry, e)
+    {
+      if (!babel_dump_entry(dreq, cursor, e))
+      {
+	FIB_ITERATE_PUT(&cursor->iter);
+	return;
+      }
+    }
+    FIB_ITERATE_END;
+
+    if (cursor->fib == &p->ip6_rtable)
+      break;
+
+    cursor->fib = &p->ip6_rtable;
+    FIB_ITERATE_INIT(&cursor->iter, cursor->fib);
+  }
+
+  cursor->fib = NULL;
+  babel_dump_free(cursor);
+  dreq->cursor = NULL;
+  dreq->free_cursor = NULL;
 }
 
 static void
@@ -2658,6 +2776,7 @@ struct protocol proto_babel = {
   .postconfig =		babel_postconfig,
   .init =		babel_init,
   .dump =		babel_dump,
+  .dump_remove =	babel_dump_remove,
   .start =		babel_start,
   .shutdown =		babel_shutdown,
   .reconfigure =	babel_reconfigure,

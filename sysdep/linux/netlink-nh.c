@@ -5,6 +5,8 @@
  */
 
 #include <errno.h>
+#include <poll.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -13,6 +15,7 @@
 #include "nest/route.h"
 #include "nest/protocol.h"
 #include "nest/cli.h"
+#include "sysdep/unix/unix.h"
 #include "sysdep/unix/krt.h"
 #include "lib/hash.h"
 #include "lib/string.h"
@@ -58,13 +61,14 @@ struct nl_nh_entry {
   struct nl_nh_key key;
   u32 id;
   bool present, supported, bird, referenced;
+  bool pending;
 };
 
 struct nl_nh_db {
   pool *pool;
   HASH(struct nl_nh_entry) ids;
   HASH(struct nl_nh_entry) keys;
-  uint referenced_routes;
+  uint referenced_routes, occupied, owned;
   u32 first, last;
   bool conflict;
 };
@@ -73,10 +77,12 @@ struct krt_nh_state {
   struct krt_proto *proto;
   struct nl_nh_db *db;
   timer *audit;
+  struct io_request *audit_request;
   btime last_audit;
   u32 first, last, cursor;
   uint errors, reclaimed, incomplete;
   bool enabled, refresh, uncertain;
+  bool stopping, cleanup_verified;
 };
 
 #define NHI_KEY(x)	x->id
@@ -103,25 +109,25 @@ typedef int (*nh_dump_hook)(const struct nlmsghdr *, void *);
  * Incomplete dumps are errors, including a nonzero status inside NLMSG_DONE.
  */
 static int
-nh_exchange(struct nlmsghdr *request, nh_dump_hook hook, void *data)
+nh_exchange(struct nlmsghdr *request, nh_dump_hook hook, void *data, btime until)
 {
   int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
   if (fd < 0)
     return -errno;
 
-  struct timeval timeout = { .tv_sec = 3 };
+  btime deadline = current_time_now() + (hook ? 30 S : 3 S);
+  if (until)
+    deadline = MIN(deadline, until);
+  btime idle = MIN(deadline, current_time_now() + 3 S);
   struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
   int err = -EIO;
-  if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
-  {
-    err = -errno;
-    goto done;
-  }
 
   request->nlmsg_seq = 1;
-  if (sendto(fd, request, request->nlmsg_len, 0, (struct sockaddr *) &kernel, sizeof(kernel)) < 0)
+  ssize_t sent = sendto(fd, request, request->nlmsg_len, MSG_DONTWAIT,
+                        (struct sockaddr *) &kernel, sizeof(kernel));
+  if (sent != request->nlmsg_len)
   {
-    err = -errno;
+    err = sent < 0 ? -errno : -EIO;
     goto done;
   }
 
@@ -132,16 +138,28 @@ nh_exchange(struct nlmsghdr *request, nh_dump_hook hook, void *data)
 
   for (;;)
   {
+    int wait = nl_wait(fd, POLLIN, idle);
+    if (wait)
+    {
+      err = -wait;
+      goto done;
+    }
+
     struct sockaddr_nl from;
     struct iovec iov = { rx.data, sizeof(rx.data) };
     struct msghdr msg = {
       .msg_name = &from, .msg_namelen = sizeof(from),
       .msg_iov = &iov, .msg_iovlen = 1,
     };
-    int size = recvmsg(fd, &msg, 0);
+    int size = recvmsg(fd, &msg, MSG_DONTWAIT);
+    if (current_time_now() >= idle)
+    {
+      err = -ETIMEDOUT;
+      goto done;
+    }
     if (size < 0)
     {
-      if (errno == EINTR)
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
 	continue;
       err = -errno;
       goto done;
@@ -154,6 +172,7 @@ nh_exchange(struct nlmsghdr *request, nh_dump_hook hook, void *data)
       if (h->nlmsg_seq != request->nlmsg_seq)
 	continue;
 
+      idle = MIN(deadline, current_time_now() + 3 S);
       if (h->nlmsg_flags & NLM_F_DUMP_INTR)
       {
 	err = -EAGAIN;
@@ -200,7 +219,7 @@ done:
 }
 
 static int
-nh_dump_objects(nh_dump_hook hook, void *data)
+nh_dump_objects(nh_dump_hook hook, void *data, btime until)
 {
   struct {
     struct nlmsghdr h;
@@ -210,7 +229,7 @@ nh_dump_objects(nh_dump_hook hook, void *data)
 	   .nlmsg_len = NLMSG_LENGTH(sizeof(struct nhmsg)) },
   };
 
-  return nh_exchange(&r.h, hook, data);
+  return nh_exchange(&r.h, hook, data, until);
 }
 
 static int
@@ -224,7 +243,7 @@ nh_dump_routes(nh_dump_hook hook, void *data)
 	   .nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)) },
   };
 
-  return nh_exchange(&req.h, hook, data);
+  return nh_exchange(&req.h, hook, data, 0);
 }
 
 static int
@@ -260,7 +279,7 @@ nh_write(u32 id, const struct nl_nh_key *key)
     put_ip6(r.gateway, key->gateway);
   }
 
-  return nh_exchange(&r.h, NULL, NULL);
+  return nh_exchange(&r.h, NULL, NULL, 0);
 }
 
 static struct nl_nh_entry *
@@ -360,6 +379,8 @@ nh_read_object(const struct nlmsghdr *h, void *data)
   e->bird = msg->nh_protocol == RTPROT_BIRD;
   e->supported = simple && gateway && key.ifindex && ip6_nonzero(key.gateway);
   e->key = key;
+  db->occupied++;
+  db->owned += e->bird && e->supported;
   return 0;
 }
 
@@ -424,7 +445,7 @@ nh_probe_reply(const struct nlmsghdr *h, void *data UNUSED)
 int
 krt_nh_check_config(const struct krt_config *cf)
 {
-  int err = nh_dump_objects(nh_probe_reply, NULL);
+  int err = nh_dump_objects(nh_probe_reply, NULL, 0);
   if (err)
     return err;
 
@@ -452,21 +473,24 @@ nl_nh_read_free(struct nl_nh_db *db)
 }
 
 int
-nl_nh_read(struct nl_nh_db **db, u32 id, ip_addr *gw, u32 *ifindex, byte *flags)
+nl_nh_snapshot(struct nl_nh_db **out, btime deadline)
 {
-  if (!*db)
-  {
-    *db = nh_db_new(krt_pool);
-    if (nh_dump_objects(nh_read_object, *db) < 0)
-    {
-      /* Remember the failed lookup for the rest of this scan. */
-      nl_nh_read_free(*db);
-      *db = nh_db_new(krt_pool);
-      return 0;
-    }
-  }
+  struct nl_nh_db *db = nh_db_new(NULL);
+  int error = nh_dump_objects(nh_read_object, db, deadline);
+  if (error)
+    nl_nh_read_free(db);
+  else
+    *out = db;
+  return error;
+}
 
-  struct nl_nh_entry *e = HASH_FIND((*db)->ids, NHI, id);
+int
+nl_nh_read(struct nl_nh_db *db, u32 id, ip_addr *gw, u32 *ifindex, byte *flags)
+{
+  if (!db)
+    return 0;
+
+  struct nl_nh_entry *e = HASH_FIND(db->ids, NHI, id);
   if (!e || !e->supported)
     return 0;
 
@@ -489,22 +513,18 @@ nh_schedule_audit(struct krt_nh_state *s)
     tm_start(s->audit, MAX(1 S, s->last_audit + NH_AUDIT_INTERVAL - current_time()));
 }
 
-/* Nexthop deletion also removes its kernel routes. Audit the whole namespace,
- * including group memberships, before deleting any IDs in the reserved range.
- * The range is exclusively managed by this instance.
- */
 static int
-nh_audit(struct krt_nh_state *s, const struct krt_config *cf, bool collect)
+nh_initial_audit(struct krt_nh_state *s, const struct krt_config *cf)
 {
   struct nl_nh_db *db = nh_db_new(s->proto->p.pool);
   db->first = s->first;
   db->last = s->last;
   struct nh_route_audit audit = { .db = db, .cf = cf };
-  int err = nh_dump_objects(nh_read_object, db);
+  int err = nh_dump_objects(nh_read_object, db, 0);
   if (!err)
     err = nh_dump_routes(nh_read_reference, &audit);
-
   s->last_audit = current_time();
+
   if (err)
   {
     s->incomplete++;
@@ -514,56 +534,208 @@ nh_audit(struct krt_nh_state *s, const struct krt_config *cf, bool collect)
   }
 
   db->conflict = audit.conflict;
-  bool safe = !s->uncertain;
+  HASH_WALK(db->ids, next_id, e)
+    if (nh_owned(s, e) && e->key.ifindex && !HASH_FIND(db->keys, NHK, e->key))
+      HASH_INSERT2(db->keys, NHK, db->pool, e);
+  HASH_WALK_END;
+
+  nl_nh_read_free(s->db);
+  s->db = db;
+  s->refresh = false;
   s->uncertain = false;
-  bool retry = false;
-  HASH_WALK_DELSAFE(db->ids, next_id, e)
+  return 0;
+}
+
+struct nh_audit_job {
+  struct io_job job;
+  struct krt_nh_state *state;
+  struct krt_config cf;
+  struct nl_nh_db *db;
+  pool *retired;
+  u64 generation;
+  u32 unused[KRT_MAX_PENDING_WRITES];
+  uint count;
+  int error;
+  bool conflict, uncertain, has_unused, more_unused;
+};
+
+static void
+nh_audit_run(struct io_job *io)
+{
+  struct nh_audit_job *job = (void *) io;
+  struct nh_route_audit audit = { .db = job->db, .cf = &job->cf };
+  job->error = nh_dump_objects(nh_read_object, job->db, io->deadline);
+  if (!job->error)
+    job->error = nh_dump_routes(nh_read_reference, &audit);
+  job->conflict = audit.conflict;
+  if (job->error)
+    return;
+
+  struct nl_nh_db *db = job->db;
+  HASH_WALK(db->ids, next_id, e)
   {
-    if (!nh_owned(s, e))
+    if (!e->present || !e->bird || !e->supported || e->id < db->first || e->id > db->last)
       continue;
 
-    if (collect && safe && !e->referenced)
+    if (!e->referenced)
     {
-      int rv = nh_write(e->id, NULL);
-      if (!rv || rv == -ENOENT || rv == -ESRCH)
+      job->has_unused = true;
+      if (!job->uncertain && job->count < ARRAY_SIZE(job->unused))
       {
-	HASH_REMOVE(db->ids, NHI, e);
-	mb_free(e);
-	s->reclaimed++;
-	continue;
+        job->unused[job->count++] = e->id;
+        continue;
       }
-      s->errors++;
-      retry = true;
+      job->more_unused = true;
     }
 
     if (e->key.ifindex && !HASH_FIND(db->keys, NHK, e->key))
       HASH_INSERT2(db->keys, NHK, db->pool, e);
   }
-  HASH_WALK_DELSAFE_END;
+  HASH_WALK_END;
+}
 
-  if (collect && s->db)
+static void
+nh_audit_free(struct io_job *io)
+{
+  struct nh_audit_job *job = (void *) io;
+  rfree(job->retired);
+  nl_nh_read_free(job->db);
+  xfree(job);
+}
+
+struct nh_delete_job {
+  struct io_job job;
+  struct krt_nh_state *state;
+  u32 id;
+  int error;
+};
+
+static void
+nh_delete_run(struct io_job *io)
+{
+  struct nh_delete_job *job = (void *) io;
+  job->error = nh_write(job->id, NULL);
+}
+
+static void
+nh_delete_free(struct io_job *io)
+{
+  xfree(io);
+}
+
+static void
+nh_delete_done(struct io_job *io, void *unused UNUSED)
+{
+  struct nh_delete_job *job = (void *) io;
+  struct krt_nh_state *s = job->state;
+  struct nl_nh_entry *e = HASH_FIND(s->db->ids, NHI, job->id);
+  krt_write_complete(s->proto);
+  if (job->error && job->error != -ENOENT && job->error != -ESRCH)
   {
-    /* A lost notification can hide both removal of a nexthop and removal
-     * of its routes. Reconcile the FIB after recovering the object view. */
-    bool rescan = !safe;
-    HASH_WALK(s->db->keys, next_key, old)
-    {
-      struct nl_nh_entry *now = HASH_FIND(db->ids, NHI, old->id);
-      if (!now)
-	rescan = true;
-    }
-    HASH_WALK_END;
-    if (rescan && s->proto->ready)
-      krt_request_scan(s->proto);
+    s->errors++;
+    s->refresh = true;
+    if (e)
+      e->pending = false;
+  }
+  else if (e)
+  {
+    s->db->occupied -= e->present;
+    s->db->owned -= nh_owned(s, e);
+    HASH_REMOVE(s->db->ids, NHI, e);
+    mb_free(e);
+    s->reclaimed++;
+  }
+}
+
+static bool
+nh_delete_submit(struct krt_nh_state *s, struct nl_nh_entry *e)
+{
+  if (s->proto->pending_writes >= KRT_MAX_PENDING_WRITES)
+    return false;
+
+  struct nh_delete_job *job = xmalloc(sizeof(*job));
+  *job = (struct nh_delete_job) {
+    .job = { .run = nh_delete_run, .done = nh_delete_done, .free = nh_delete_free },
+    .state = s,
+    .id = e->id,
+  };
+
+  if (!io_submit_job(s->proto->p.pool, IO_QUEUE_KERNEL_WRITE, &job->job, NULL))
+  {
+    xfree(job);
+    return false;
   }
 
-  nl_nh_read_free(s->db);
-  s->db = db;
-  s->refresh = false;
-  if (collect && (!safe || retry))
-    nh_schedule_audit(s);
+  e->pending = true;
+  s->proto->pending_writes++;
+  return true;
+}
 
-  return 0;
+static void
+nh_audit_done(struct io_job *io, void *unused UNUSED)
+{
+  struct nh_audit_job *job = (void *) io;
+  struct krt_nh_state *s = job->state;
+  struct krt_proto *p = s->proto;
+  s->audit_request = NULL;
+  krt_write_complete(p);
+  s->last_audit = current_time();
+
+  if (job->error || job->generation != p->sys.route_generation)
+  {
+    s->incomplete++;
+    s->uncertain = true;
+    if (job->error)
+    {
+      p->last_write_error = -job->error;
+      log(L_WARN "%s: Incomplete nexthop audit: %M", p->p.name, -job->error);
+    }
+    tm_start(s->audit, job->error ? 2 S : 100 MS);
+    return;
+  }
+
+  struct nl_nh_db *db = job->db;
+  job->db = NULL;
+  rmove(db->pool, p->p.pool);
+  db->conflict = job->conflict;
+  bool was_uncertain = s->uncertain;
+  bool retry = job->more_unused;
+  s->uncertain = false;
+  s->refresh = false;
+
+  /* Detach the retired index before the worker releases its entries. */
+  if (s->db)
+  {
+    job->retired = rp_new(NULL, "Retired kernel nexthop objects");
+    rmove(s->db->pool, job->retired);
+  }
+  s->db = db;
+
+  btime deadline = current_time_now() + 5 MS;
+  for (uint i = 0; i < job->count; i++)
+  {
+    struct nl_nh_entry *e = HASH_FIND(db->ids, NHI, job->unused[i]);
+    if (!was_uncertain && current_time_now() < deadline && nh_delete_submit(s, e))
+      continue;
+
+    retry = true;
+    if (e->key.ifindex && !HASH_FIND(db->keys, NHK, e->key))
+      HASH_INSERT2(db->keys, NHK, db->pool, e);
+  }
+
+  if (s->stopping)
+  {
+    s->cleanup_verified = !job->has_unused;
+    if (!s->cleanup_verified)
+      tm_start(s->audit, 2 S);
+  }
+  else
+  {
+    if (p->ready)
+      krt_request_scan(p);
+    if (retry || was_uncertain)
+      nh_schedule_audit(s);
+  }
 }
 
 static void
@@ -571,11 +743,34 @@ nh_audit_timer(timer *t)
 {
   struct krt_nh_state *s = t->data;
   struct krt_proto *p = s->proto;
-  int err = nh_audit(s, KRT_CF, true);
-  if (err)
+  if (s->audit_request || (p->sys.closing && !s->stopping))
+    return;
+
+  if (p->pending_writes)
   {
-    log(L_WARN "%s: Nexthop audit incomplete: %s", s->proto->p.name, strerror(-err));
-    nh_schedule_audit(s);
+    tm_start(t, 1 S);
+    return;
+  }
+
+  struct nh_audit_job *job = xmalloc(sizeof(*job));
+  *job = (struct nh_audit_job) {
+    .job = { .dispose_in_worker = true, .run = nh_audit_run, .done = nh_audit_done, .free = nh_audit_free },
+    .state = s,
+    .cf.sys = KRT_CF->sys,
+    .db = nh_db_new(NULL),
+    .generation = p->sys.route_generation,
+    .uncertain = s->uncertain,
+  };
+  job->db->first = s->first;
+  job->db->last = s->last;
+
+  s->audit_request = io_submit_job(p->p.pool, IO_QUEUE_KERNEL, &job->job, NULL);
+  if (s->audit_request)
+    p->pending_writes++;
+  else
+  {
+    nh_audit_free(&job->job);
+    tm_start(t, 2 S);
   }
 }
 
@@ -592,7 +787,17 @@ krt_nh_start(struct krt_proto *p, const struct krt_config *cf)
   s->enabled = true;
   s->audit = tm_new_init(p->p.pool, nh_audit_timer, s, 0, 0);
 
-  int err = nh_audit(s, cf, false);
+  if (io_loop_running)
+  {
+    s->db = nh_db_new(p->p.pool);
+    s->refresh = true;
+    s->uncertain = true;
+    p->sys.nh = s;
+    tm_start(s->audit, 0);
+    return 1;
+  }
+
+  int err = nh_initial_audit(s, cf);
   if (err || s->db->conflict)
   {
     if (err)
@@ -619,12 +824,31 @@ krt_nh_stop(struct krt_proto *p)
     return;
 
   tm_stop(s->audit);
-  /* The UNIX syncer has already flushed routes unless it is preserving them. */
-  nh_audit(s, KRT_CF, true);
   rfree(s->audit);
-  nl_nh_read_free(s->db);
+  struct nh_audit_job *retire = xmalloc(sizeof(*retire));
+  *retire = (struct nh_audit_job) {
+    .job.free = nh_audit_free,
+    .retired = rp_new(NULL, "Retired kernel nexthop objects"),
+  };
+  rmove(s->db->pool, retire->retired);
+  io_dispose_job(IO_QUEUE_KERNEL, &retire->job);
   mb_free(s);
   p->sys.nh = NULL;
+}
+
+bool
+krt_nh_prepare_shutdown(struct krt_proto *p)
+{
+  struct krt_nh_state *s = p->sys.nh;
+  if (!s || s->cleanup_verified)
+    return true;
+
+  if (!s->stopping)
+  {
+    s->stopping = true;
+    tm_start(s->audit, 0);
+  }
+  return false;
 }
 
 int
@@ -652,10 +876,9 @@ krt_nh_reconfigure(struct krt_proto *p, const struct krt_config *cf)
     if (s->enabled)
       return 1;
 
-    if (nh_audit(s, cf, false) || s->db->conflict)
-      return 0;
-
     s->enabled = true;
+    s->refresh = true;
+    tm_start(s->audit, 0);
   }
   else if (!krt_nh_start(p, cf))
     return 0;
@@ -686,6 +909,74 @@ krt_nh_needs_sync(struct krt_proto *p, rte *old, rte *new)
   return !e || !nh_owned(s, e);
 }
 
+struct nh_create_job {
+  struct io_job job;
+  struct krt_proto *proto;
+  struct nl_nh_key key;
+  u32 id;
+  int error;
+};
+
+static void
+nh_create_run(struct io_job *io)
+{
+  struct nh_create_job *job = (void *) io;
+  job->error = nh_write(job->id, &job->key);
+}
+
+static void
+nh_create_done(struct io_job *io, void *unused UNUSED)
+{
+  struct nh_create_job *job = (void *) io;
+  struct krt_proto *p = job->proto;
+  struct krt_nh_state *s = p->sys.nh;
+  struct nl_nh_entry *e = HASH_FIND(s->db->ids, NHI, job->id);
+  krt_write_complete(p);
+
+  if (e && e->pending && NHK_EQ(e->key, job->key))
+  {
+    e->pending = false;
+    if (!job->error)
+    {
+      e->present = e->bird = e->supported = true;
+      s->db->occupied++;
+      s->db->owned++;
+    }
+    else
+    {
+      HASH_REMOVE(s->db->keys, NHK, e);
+      if (job->error == -EEXIST)
+      {
+        e->present = true;
+        s->db->occupied++;
+      }
+      else
+      {
+	HASH_REMOVE(s->db->ids, NHI, e);
+	mb_free(e);
+      }
+    }
+  }
+  else
+    s->refresh = true;
+
+  if (job->error && job->error != -EEXIST)
+  {
+    if (!s->errors++)
+      log(L_WARN "%s: Cannot create IPv6 nexthop: %M", p->p.name, -job->error);
+    s->refresh = true;
+  }
+
+  if (!p->sys.closing)
+    krt_request_scan(p);
+}
+
+static void
+nh_create_free(struct io_job *io)
+{
+  xfree(io);
+}
+
 int
 krt_nh_select(struct krt_proto *p, rte *r, u32 *id)
 {
@@ -697,7 +988,15 @@ krt_nh_select(struct krt_proto *p, rte *r, u32 *id)
     return 1;
 
   struct krt_nh_state *s = p->sys.nh;
-  if ((s->refresh && nh_audit(s, KRT_CF, false)) || s->db->conflict)
+  if (s->audit_request)
+    return -EAGAIN;
+  if (s->refresh)
+  {
+    if (!tm_active(s->audit) || tm_remains(s->audit) > 100 MS)
+      tm_start(s->audit, 100 MS);
+    return -EAGAIN;
+  }
+  if (s->db->conflict)
     return 0;
 
   const struct nexthop *nh = &r->attrs->nh;
@@ -709,6 +1008,8 @@ krt_nh_select(struct krt_proto *p, rte *r, u32 *id)
   struct nl_nh_entry *e = HASH_FIND(s->db->keys, NHK, key);
   if (e)
   {
+    if (e->pending)
+      return -EAGAIN;
     *id = e->id;
     return 1;
   }
@@ -721,26 +1022,28 @@ krt_nh_select(struct krt_proto *p, rte *r, u32 *id)
     if (HASH_FIND(s->db->ids, NHI, next))
       continue;
 
-    int err = nh_write(next, &key);
-    if (err == -EEXIST)
-    {
-      nh_db_entry(s->db, next)->present = true;
-      continue;
-    }
+    if (p->pending_writes >= KRT_MAX_PENDING_WRITES)
+      return -EAGAIN;
 
-    if (err)
+    struct nh_create_job *job = xmalloc(sizeof(*job));
+    *job = (struct nh_create_job) {
+      .job = { .run = nh_create_run, .done = nh_create_done, .free = nh_create_free },
+      .proto = p,
+      .key = key,
+      .id = next,
+    };
+    if (!io_submit_job(p->p.pool, IO_QUEUE_KERNEL_WRITE, &job->job, NULL))
     {
-      if (!s->errors)
-	log(L_WARN "%s: Cannot create IPv6 nexthop: %s", p->p.name, strerror(-err));
-      return 0;
+      xfree(job);
+      return -EAGAIN;
     }
 
     e = nh_db_entry(s->db, next);
-    e->present = e->bird = e->supported = true;
+    e->pending = true;
     e->key = key;
     HASH_INSERT2(s->db->keys, NHK, s->db->pool, e);
-    *id = next;
-    return 1;
+    p->pending_writes++;
+    return -EAGAIN;
   }
   while (s->cursor != first);
 
@@ -819,18 +1122,8 @@ krt_nh_show(struct proto *P)
   if (!s)
     return;
 
-  uint owned = 0, occupied = 0;
-  struct nl_nh_entry *e;
-  HASH_WALK(s->db->ids, next_id, e)
-    if (e->present && (e->id >= s->first) && (e->id <= s->last))
-    {
-      occupied++;
-      owned += nh_owned(s, e);
-    }
-  HASH_WALK_END;
-
   cli_msg(-1006, "  Nexthop objects: %s, range %u..%u, %u owned, %u occupied",
-	  s->enabled ? "on" : "draining", s->first, s->last, owned, occupied);
+	  s->enabled ? "on" : "draining", s->first, s->last, s->db->owned, s->db->occupied);
   cli_msg(-1006, "    Kernel synchronization: %s", p->initialized ? "ready" : "waiting");
   cli_msg(-1006, "    Last audit: %u route references, %u reclaimed, %u incomplete, %u write errors",
 	  s->db->referenced_routes, s->reclaimed, s->incomplete, s->errors);

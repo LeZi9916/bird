@@ -10,6 +10,7 @@
 #include "lib/resource.h"
 #include "lib/lists.h"
 #include "lib/event.h"
+#include "lib/timer.h"
 
 #include <errno.h>
 #include <stdlib.h>
@@ -27,6 +28,7 @@
 #endif
 
 long page_size = 0;
+_Atomic uint pages_total;
 
 #ifdef HAVE_MMAP
 #define KEEP_PAGES_MAIN_MAX	256
@@ -36,6 +38,8 @@ long page_size = 0;
 STATIC_ASSERT(KEEP_PAGES_MAIN_MIN * 4 < KEEP_PAGES_MAIN_MAX);
 
 static bool use_fake = 0;
+/* Only the main thread owns the page lists and their cleanup event. */
+static _Thread_local bool cache_pages;
 
 #if DEBUGGING
 struct free_page {
@@ -67,6 +71,8 @@ struct free_pages {
 static void global_free_pages_cleanup_event(void *);
 static void *alloc_cold_page(void);
 
+static struct dump_list_cursor *page_dumps;
+
 static struct free_pages global_free_pages = {
   .min = KEEP_PAGES_MAIN_MIN,
   .max = KEEP_PAGES_MAIN_MAX,
@@ -74,7 +80,7 @@ static struct free_pages global_free_pages = {
 };
 
 uint *pages_kept = &global_free_pages.cnt;
-uint pages_kept_cold, pages_kept_cold_index, pages_total;
+uint pages_kept_cold, pages_kept_cold_index;
 
 static void *
 alloc_sys_page(void)
@@ -112,12 +118,17 @@ alloc_page(void)
   }
 
 #ifdef HAVE_MMAP
+  if (!cache_pages)
+    return alloc_sys_page();
+
   struct free_pages *fps = &global_free_pages;
 
   /* If there is any free page kept hot, we use it. */
   if (fps->cnt)
   {
     struct free_page *fp = SKIP_BACK(struct free_page, n, NODE HEAD(fps->pages));
+    if (page_dumps)
+      dump_list_removed(page_dumps, &fp->n);
     rem_node(&fp->n);
 
     /* If the hot-free-page cache is getting short, request the cleanup routine to replenish the cache */
@@ -149,6 +160,8 @@ alloc_cold_page(void)
 
     /* Or the keeper page has no more cold page pointer, return the keeper page */
     pages_kept_cold_index--;
+    if (page_dumps)
+      dump_list_removed(page_dumps, &ep->n);
     rem_node(&ep->n);
     return ep;
   }
@@ -170,6 +183,14 @@ free_page(void *ptr)
   }
 
 #ifdef HAVE_MMAP
+  if (!cache_pages)
+  {
+    if (munmap(ptr, page_size) < 0)
+      die("munmap(%p) failed: %m", ptr);
+    pages_total--;
+    return;
+  }
+
   struct free_pages *fps = &global_free_pages;
   struct free_page *fp = ptr;
 
@@ -201,6 +222,8 @@ global_free_pages_cleanup_event(void *data UNUSED)
   for (int limit = CLEANUP_PAGES_BULK; limit && (fps->cnt > fps->max / 2); fps->cnt--, limit--)
   {
     struct free_page *fp = SKIP_BACK(struct free_page, n, NODE TAIL(fps->pages));
+    if (page_dumps)
+      dump_list_removed(page_dumps, &fp->n);
     rem_node(&fp->n);
 
     /* Empty pages are stored as pointers. To store them, we need a pointer block. */
@@ -241,19 +264,47 @@ void
 page_dump(struct dump_request *dreq)
 {
 #ifdef HAVE_MMAP
-  RDUMP("Hot pages:\n");
-  node *n;
-  WALK_LIST(n, global_free_pages.pages)
-    RDUMP("  %p\n", n);
-
-  RDUMP("Cold pages:\n");
-  WALK_LIST(n, global_free_pages.empty)
+  if (use_fake)
+    return;
+  struct dump_list_cursor *c = dreq->cursor;
+  if (!c)
   {
-    struct empty_pages *ep = SKIP_BACK(struct empty_pages, n, n);
-    RDUMP("  %p (index)\n", ep);
-    for (uint i=0; i<ep->pos; i++)
-      RDUMP("    %p\n", ep->pages[i]);
+    RDUMP("Hot pages:\n");
+    c = dump_list_start(dreq, &page_dumps, &global_free_pages.pages);
   }
+  if (!c->bucket)
+  {
+    node *n;
+    while ((n = dump_list_next(dreq, c)))
+      RDUMP("  %p\n", n);
+    if (dreq->paused)
+      return;
+    RDUMP("Cold pages:\n");
+    c->bucket = 1;
+    c->next = HEAD(global_free_pages.empty);
+  }
+  for (;;)
+  {
+    if (!c->item)
+    {
+      c->item = dump_list_next(dreq, c);
+      if (!c->item)
+        break;
+      c->offset = 0;
+      RDUMP("  %p (index)\n", SKIP_BACK(struct empty_pages, n, c->item));
+    }
+    struct empty_pages *ep = SKIP_BACK(struct empty_pages, n, c->item);
+    while (c->offset < ep->pos)
+    {
+      if (dump_yield(dreq, current_time_now()))
+        return;
+      RDUMP("    %p\n", ep->pages[c->offset++]);
+    }
+    c->item = NULL;
+  }
+  if (dreq->paused)
+    return;
+  dump_list_end(dreq);
   RDUMP("This request: %p\n", dreq);
 #endif
 }
@@ -268,6 +319,7 @@ resource_sys_init(void)
 #endif
 
 #ifdef HAVE_MMAP
+  cache_pages = true;
   ASSERT_DIE(global_free_pages.cnt == 0);
 
   /* Check what page size the system supports */

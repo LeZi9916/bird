@@ -33,6 +33,23 @@ struct kbr_proto {
 
   struct iface *bridge_dev;
   timer *scan_timer;
+  timer *stop_timer;
+  event *prune_event, *vlan_event;
+  list vlan_requests_pending;
+  struct fib_iterator prune_iter;
+  struct rte_reader prune_routes;
+  net_addr_eth prune_key;
+  bool resume_net;
+  struct nl_bridge_scan *scan;
+  u64 scan_generation;
+  uint pending_writes;
+  struct bmap learned_seen;
+  struct kbr_vlan *vlans, *vlan_cursor;
+  u64 vlan_round;
+  bool prune_exports, pruning_vlans, discard_learned;
+  list stop_writes;
+  list owned_fdb;
+  HASH(struct nl_bridge_fdb) fdb_hash;
   struct bmap sync_map[2];	/* Bridge/VXLAN FDB entries successfully written to kernel */
   struct bmap seen_map[2];	/* Bridge/VXLAN FDB entries seen during last periodic scan */
 
@@ -40,6 +57,9 @@ struct kbr_proto {
   int vlan_filtering;
   bool ready;			/* Initial feed has been finished */
   bool synced;			/* First scan has been finished */
+  bool pruning;
+  bool closing;
+  bool flush_retry;
 
   struct kbr_proto *hash_next;
 
@@ -58,6 +78,8 @@ struct kbr_vlan {
   bool mark_vlan;
   bool mark_tunnel;
   uintptr_t owner;
+  u64 seen_round;
+  struct kbr_vlan *next_all;
   struct kbr_vlan *next;
   struct kbr_vlan *next_vni;
 };
@@ -71,13 +93,16 @@ struct kbr_vlan * kbr_find_vlan_by_vni(struct kbr_proto *p, uint ifi, uint vni);
 /* krt sysdep */
 
 int kbr_sys_start(struct kbr_proto *p);
-void kbr_sys_shutdown(struct kbr_proto *p);
+void kbr_sys_begin_shutdown(struct kbr_proto *p);
 
 void kbr_replace_fdb(struct kbr_proto *p, const net_addr *n, rte *new, rte *old, int tunnel);
 void kbr_update_fdb(struct kbr_proto *p, const net_addr *n, rte *new, rte *old, int tunnel);
-void kbr_do_fdb_scan(struct kbr_proto *p);
+void kbr_remember_fdb(struct kbr_proto *p, const net_addr *n, rte *r, bool tunnel);
+void kbr_do_scan(struct kbr_proto *p);
+bool kbr_scan_vlan_ready(struct kbr_proto *p, bool first);
+void kbr_scan_complete(struct kbr_proto *p, bool complete);
+void kbr_write_progress(struct kbr_proto *p);
 
-void kbr_update_vlan(struct iface *i, uint vid, bool new, bool old, bool new_tunnel, bool old_tunnel, uint new_vni, uint old_vni);
-void kbr_do_vlan_scan(struct kbr_proto *p);
+void kbr_update_vlan(struct kbr_proto *p, struct iface *i, uint vid, bool new, bool old, bool new_tunnel, bool old_tunnel, uint new_vni, uint old_vni);
 
 #endif

@@ -16,10 +16,20 @@ struct kif_config;
 struct kif_proto;
 
 #include "nest/iface.h"
+#include "lib/hash.h"
 #include "sysdep/config.h"
 #include CONFIG_INCLUDE_KRTSYS_H
 
+struct krt_pending_write {
+  struct krt_pending_write *next;
+  struct io_request *request;
+  net_addr_union dst;
+  u32 metric;
+  bool mergeable, latest;
+};
+
 #define KRT_DEFAULT_ECMP_LIMIT	16
+#define KRT_MAX_PENDING_WRITES	128
 
 #define EA_KRT_SOURCE	EA_CODE(PROTOCOL_KERNEL, 0)
 #define EA_KRT_METRIC	EA_CODE(PROTOCOL_KERNEL, 1)
@@ -70,6 +80,11 @@ struct krt_proto {
 #endif
 
   timer *scan_timer;
+  struct fib_iterator *prune_iter;
+  struct event *prune_event;
+  uint pending_writes;
+  HASH(struct krt_pending_write) writes;
+  int last_write_error;
   struct bmap sync_map;		/* Keeps track which exported routes were successfully written to kernel */
   struct bmap seen_map;		/* Routes seen during last periodic scan */
   node krt_node;		/* Node in krt_proto_list */
@@ -77,6 +92,8 @@ struct krt_proto {
   byte ready;			/* Initial feed has been finished */
   byte initialized;		/* First scan has been finished */
   byte reload;			/* Next scan is doing reload */
+  byte scanning;		/* Backend scan in progress */
+  byte pruning;			/* Reconciliation is being applied in batches */
   byte scan_incomplete;		/* Backend could not reconcile every route */
 };
 
@@ -158,6 +175,13 @@ void krt_sys_copy_config(struct krt_config *, struct krt_config *);
 
 int  krt_capable(rte *e);
 void krt_do_scan(struct krt_proto *);
+void krt_scan_complete(struct krt_proto *, bool complete);
+void krt_write_complete(struct krt_proto *);
+struct krt_pending_write *krt_find_write(struct krt_proto *, const net_addr *);
+void krt_track_write(struct krt_proto *, struct krt_pending_write *);
+bool krt_untrack_write(struct krt_proto *, struct krt_pending_write *);
+void krt_shutdown_complete(struct krt_proto *);
+void krt_show_shutdown(void);
 void krt_replace_rte(struct krt_proto *p, net *n, rte *new, rte *old);
 int krt_sys_get_attr(const eattr *a, byte *buf, int buflen);
 

@@ -634,11 +634,26 @@ static void
 static_dump(struct proto *P, struct dump_request *dreq)
 {
   struct static_config *c = (void *) P->cf;
-  struct static_route *r;
+  node *n = dreq->cursor;
 
-  RDUMP("Static routes:\n");
-  WALK_LIST(r, c->routes)
-    static_dump_rte(dreq, r);
+  if (!n)
+  {
+    RDUMP("Static routes:\n");
+    n = HEAD(c->routes);
+  }
+
+  for (; NODE_VALID(n); n = n->next)
+  {
+    if (dump_yield(dreq, current_time_now()))
+    {
+      dreq->cursor = n;
+      return;
+    }
+
+    static_dump_rte(dreq, SKIP_BACK(struct static_route, n, n));
+  }
+
+  dreq->cursor = NULL;
 }
 
 #define IGP_TABLE(cf, sym) ((cf)->igp_table_##sym ? (cf)->igp_table_##sym ->table : NULL )

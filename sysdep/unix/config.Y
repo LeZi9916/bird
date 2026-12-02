@@ -13,8 +13,8 @@ CF_HDR
 
 CF_DEFINES
 
-static struct log_config *this_log;
-static struct cli_config *this_cli_config;
+CF_LOCAL(struct log_config *, this_log)
+CF_LOCAL(struct cli_config *, this_cli_config)
 
 CF_DECLS
 
@@ -59,7 +59,7 @@ log_limit:
 
 log_file:
    text log_limit {
-     if (!parse_and_exit)
+     if (!parse_and_exit && !io_loop_running)
      {
        this_log->rf = rf_open(new_config->pool, $1, "a");
        if (!this_log->rf) cf_error("Unable to open log file '%s': %m", $1);
@@ -115,7 +115,8 @@ conf: mrtdump_base ;
 mrtdump_base:
    MRTDUMP PROTOCOLS mrtdump_mask ';' { new_config->proto_default_mrtdump = $3; }
  | MRTDUMP text ';' {
-     if (!parse_and_exit)
+     new_config->mrtdump_path = $2;
+     if (!parse_and_exit && !io_loop_running)
      {
        struct rfile *f = rf_open(new_config->pool, $2, "a");
        if (!f) cf_error("Unable to open MRTDump file '%s': %m", $2);

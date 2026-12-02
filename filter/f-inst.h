@@ -68,7 +68,13 @@ struct f_line *f_linearize_concat(const struct f_inst * const inst[], uint count
 static inline struct f_line *f_linearize(const struct f_inst *root, uint results)
 { return f_linearize_concat(&root, 1, results); }
 
-void f_dump_line(struct dump_request *, const struct f_line *, uint indent);
+struct f_dump_stack {
+  struct f_dump_frame *frames;
+  uint count, size;
+};
+
+void f_dump_line_start(struct f_dump_stack *, const struct f_line *, uint indent);
+void f_dump_line_step(struct dump_request *, struct f_dump_stack *);
 
 
 /* Recursive iteration over filter instructions */

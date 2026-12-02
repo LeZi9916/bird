@@ -8,6 +8,7 @@
 #define _BIRD_BFD_H_
 
 #include <pthread.h>
+#include <stdatomic.h>
 
 #include "nest/bird.h"
 #include "nest/cli.h"
@@ -92,42 +93,54 @@ struct bfd_proto
 {
   struct proto p;
   struct birdloop *loop;
-  pool *tpool;
-  pthread_spinlock_t lock;
+  struct bfd_config *desired_config;
+  bool stopping;
   node bfd_node;
 
+  list all_clients;
+  HASH(struct bfd_client) clients;
+  struct bfd_client *notify_pending;
+  sock *notify_rs;
+
+  /* Shared mailboxes and immutable data for the duration of a run. */
+  _Atomic(struct bfd_client *) commands, samples;
+  atomic_uint worker_debug;
+  const char *worker_name;
+  struct iface *worker_vrf;
+  bool strict_bind;
+  bool zero_udp6_checksum_rx;
+  bool accept_ipv4, accept_ipv6, accept_direct, accept_multihop;
+  sock *notify_ws;
+
+  /* Owned by the BFD thread while it is running. */
+  pool *tpool;
+  struct bfd_client *work_pending;
   slab *session_slab;
   HASH(struct bfd_session) session_hash_id;
   HASH(struct bfd_session) session_hash_ip;
-
-  sock *notify_rs;
-  sock *notify_ws;
-  list notify_list;
-
-  sock *rx4_1;
-  sock *rx6_1;
-  sock *rx4_m;
-  sock *rx6_m;
   list iface_list;
 };
+
+#define BFD_TRACE(flags, msg, args...) \
+  do { if (atomic_load_explicit(&p->worker_debug, memory_order_relaxed) & (flags)) \
+    log(L_TRACE "%s: " msg, p->worker_name, ## args); } while (0)
 
 struct bfd_iface
 {
   node n;
   ip_addr local;
-  struct iface *iface;
-  struct bfd_iface_config *cf;
+  struct iface iface;
   struct bfd_proto *bfd;
 
   sock *sk;
   sock *rx;
   u32 uc;
-  u8 changed;
 };
 
 struct bfd_session
 {
-  node n;
+  struct bfd_client *client;
+  pool *options_pool;
   ip_addr addr;				/* Address of session */
   struct bfd_iface *ifa;		/* Iface associated with session */
   struct bfd_session *next_id;		/* Next in bfd.session_hash_id */
@@ -165,9 +178,10 @@ struct bfd_session
   timer *tx_timer;			/* Periodic control packet timer */
   timer *hold_timer;			/* Timer for session down detection time */
 
-  list request_list;			/* List of client requests (struct bfd_request) */
   btime last_state_change;		/* Time of last state change */
-  u8 notify_running;			/* 1 if notify hooks are running */
+  btime last_report;
+  u64 failure_count;
+  u8 failure_diag;
 
   u8 rx_csn_known;			/* Received crypto sequence number is known */
   u32 rx_csn;				/* Last received crypto sequence number */
@@ -224,9 +238,6 @@ extern const char *bfd_state_names[];
 
 extern const u8 bfd_auth_type_to_hash_alg[];
 
-
-static inline void bfd_lock_sessions(struct bfd_proto *p) { pthread_spin_lock(&p->lock); }
-static inline void bfd_unlock_sessions(struct bfd_proto *p) { pthread_spin_unlock(&p->lock); }
 
 /* bfd.c */
 struct bfd_session * bfd_find_session_by_id(struct bfd_proto *p, u32 id);

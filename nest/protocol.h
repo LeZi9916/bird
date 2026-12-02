@@ -68,7 +68,6 @@ struct protocol {
   node n;
   char *name;
   char *template;			/* Template for automatic generation of names */
-  int name_counter;			/* Counter for automatic name generation */
   enum protocol_class class;		/* Machine readable protocol class */
   uint preference;			/* Default protocol preference */
   uint channel_mask;			/* Mask of accepted channel types (NB_*) */
@@ -80,6 +79,7 @@ struct protocol {
   struct proto * (*init)(struct proto_config *);		/* Create new instance */
   int (*reconfigure)(struct proto *, struct proto_config *);	/* Try to reconfigure instance, returns success */
   void (*dump)(struct proto *, struct dump_request *);		/* Debugging dump */
+  void (*dump_remove)(void *, const void *);	/* Update debug dump on removal of a live object */
   int (*start)(struct proto *);			/* Start the instance */
   int (*shutdown)(struct proto *);		/* Stop the instance */
   void (*cleanup)(struct proto *);		/* Called after shutdown when protocol became hungry/down */
@@ -96,6 +96,18 @@ void protos_preconfig(struct config *);
 void protos_commit(struct config *new, struct config *old, int force_restart, int type);
 struct proto * proto_spawn(struct proto_config *cf, uint disabled);
 void protos_dump_all(struct dump_request *);
+
+struct proto_dump_state {
+  struct proto_dump_state *next;
+  struct proto *proto;
+  node *channel;
+  void (*cancel)(struct proto_dump_state *);
+  void (*remove)(struct proto_dump_state *, const void *);
+};
+
+void proto_dump_start(struct proto_dump_state *, struct proto *);
+void proto_dump_end(struct proto_dump_state *);
+void proto_dump_remove(struct proto *, const void *);
 
 #define GA_UNKNOWN	0		/* Attribute not recognized */
 #define GA_NAME		1		/* Result = name */
@@ -172,6 +184,7 @@ struct proto {
   struct proto_config *cf_new;		/* Configuration we want to switch to after shutdown (NULL=delete) */
   pool *pool;				/* Pool containing local objects */
   event *event;				/* Protocol event */
+  struct proto_dump_state *dumps;	/* Active debug dump cursors */
 
   list channels;			/* List of channels to rtables (struct channel) */
   struct channel *main_channel;		/* Primary channel */

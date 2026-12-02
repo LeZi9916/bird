@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <ctype.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <sys/param.h>
 #include <sys/types.h>
@@ -28,12 +29,16 @@
 #include "nest/route.h"
 #include "nest/protocol.h"
 #include "nest/iface.h"
+#include "conf/conf.h"
 #include "sysdep/unix/unix.h"
 #include "sysdep/unix/krt.h"
 #include "lib/string.h"
 #include "lib/socket.h"
+#include "lib/event.h"
+#include "lib/timer.h"
 
 const int rt_default_ecmp = 0;
+static u64 bsd_iface_generation;
 
 /*
  * There are significant differences in multiple tables support between BSD variants.
@@ -43,9 +48,7 @@ const int rt_default_ecmp = 0;
  * therefore multiple sockets (locked to specific table using SO_SETFIB socket
  * option) must be used.
  *
- * Both FreeBSD and OpenBSD uses separate scans for each table. In OpenBSD,
- * table_id is specified explicitly as sysctl scan argument, while in FreeBSD it
- * is handled implicitly by changing default table using setfib() syscall.
+ * FreeBSD and OpenBSD pass the selected table in the routing sysctl MIB.
  *
  * OpenBSD allows to use route metric. The behavior is controlled by these macro
  * KRT_USE_METRIC, which enables use of rtm_priority in route send/recevive.
@@ -53,7 +56,6 @@ const int rt_default_ecmp = 0;
  * metric values.
  *
  * KRT_SHARED_SOCKET	- use shared kernel socked instead of one for each krt_proto
- * KRT_USE_SETFIB_SCAN	- use setfib() for sysctl() route scan
  * KRT_USE_SETFIB_SOCK	- use SO_SETFIB socket option for kernel sockets
  * KRT_USE_SYSCTL_7	- use 7-th arg of sysctl() as table id for route scans
  * KRT_USE_SYSCTL_NET_FIBS - use net.fibs sysctl() for dynamic max number of fibs
@@ -61,7 +63,7 @@ const int rt_default_ecmp = 0;
 
 #ifdef __FreeBSD__
 #define KRT_MAX_TABLES 256
-#define KRT_USE_SETFIB_SCAN
+#define KRT_USE_SYSCTL_7
 #define KRT_USE_SETFIB_SOCK
 #define KRT_USE_SYSCTL_NET_FIBS
 #endif
@@ -122,34 +124,6 @@ krt_get_max_tables(void)
 }
 
 #endif /* KRT_USE_SYSCTL_NET_FIBS */
-
-
-/* setfib() syscall for FreeBSD scans */
-
-#ifdef KRT_USE_SETFIB_SCAN
-
-/*
-static int krt_default_fib;
-
-static int
-krt_get_active_fib(void)
-{
-  int fib;
-  size_t fib_len = sizeof(fib);
-
-  if (sysctlbyname("net.my_fibnum", &fib, &fib_len, NULL, 0) < 0)
-  {
-    log(L_WARN "KRT: unable to get active fib number: %m");
-    return 0;
-  }
-
-  return fib;
-}
-*/
-
-extern int setfib(int fib);
-
-#endif /* KRT_USE_SETFIB_SCAN */
 
 
 /* table_id -> krt_proto map */
@@ -221,7 +195,7 @@ sockaddr_fill_dl(struct sockaddr_dl *sa, struct iface *ifa)
 }
 
 static int
-krt_send_route(struct krt_proto *p, int cmd, rte *e)
+krt_build_route(struct krt_proto *p, int cmd, rte *e, struct ks_msg *out)
 {
   net *net = e->net;
   rta *a = e->attrs;
@@ -282,7 +256,7 @@ krt_send_route(struct krt_proto *p, int cmd, rte *e)
     if (!i)
     {
       log(L_ERR "KRT: Cannot find loopback iface");
-      return -1;
+      return 0;
     }
   }
 
@@ -297,7 +271,7 @@ krt_send_route(struct krt_proto *p, int cmd, rte *e)
       break;
     default:
       log(L_ERR "KRT: Not sending route %N to kernel", net->n.addr);
-      return -1;
+      return 0;
   }
 
   sockaddr_fill(&dst,  af, net_prefix(net->n.addr), NULL, 0);
@@ -336,7 +310,7 @@ krt_send_route(struct krt_proto *p, int cmd, rte *e)
     if (!addr)
     {
       log(L_ERR "KRT: interface %s has no IP addess", i->name);
-      return -1;
+      return 0;
     }
 
     /* Embed interface ID to link-local address */
@@ -366,35 +340,187 @@ krt_send_route(struct krt_proto *p, int cmd, rte *e)
   l = body - (char *)&msg;
   msg.rtm.rtm_msglen = l;
 
-  if ((l = write(p->sys.sk->fd, (char *)&msg, l)) < 0) {
-    log(L_ERR "KRT: Error sending route %N to kernel: %m", net->n.addr);
-    return -1;
+  memcpy(out, &msg, l);
+  return l;
+}
+
+struct bsd_route_write {
+  struct io_job job;
+  struct krt_proto *proto;
+  int fd, err;
+  uint delete_len, add_len;
+  u32 rte_id;
+  struct krt_pending_write pending;
+  struct ks_msg delete_msg, add_msg;
+};
+
+static int
+bsd_write_message(int fd, const struct ks_msg *msg, uint len, btime deadline)
+{
+  for (;;)
+  {
+    btime left = deadline - current_time_now();
+    if (left <= 0)
+      return ETIMEDOUT;
+
+    ssize_t sent = write(fd, msg, len);
+    if (sent == len)
+      return 0;
+    if (sent >= 0)
+      return EIO;
+    if (errno == EINTR)
+      continue;
+    if (errno == ESRCH && msg->rtm.rtm_type == RTM_DELETE)
+      return 0;
+    if (errno != EAGAIN && errno != EWOULDBLOCK)
+      return errno;
+
+    struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+    int rv = poll(&pfd, 1, (left + 999) TO_MS);
+    if (!rv)
+      return ETIMEDOUT;
+    if (rv < 0 && errno != EINTR)
+      return errno;
+  }
+}
+
+static void
+bsd_route_write_run(struct io_job *io)
+{
+  struct bsd_route_write *job = (void *) io;
+  if (job->delete_len)
+    job->err = bsd_write_message(job->fd, &job->delete_msg, job->delete_len, io->deadline);
+  if (job->add_len && !job->err)
+    job->err = bsd_write_message(job->fd, &job->add_msg, job->add_len, io->deadline);
+}
+
+static void
+bsd_route_write_done(struct io_job *io, void *unused UNUSED)
+{
+  struct bsd_route_write *job = (void *) io;
+  struct krt_proto *p = job->proto;
+  bool latest = krt_untrack_write(p, &job->pending);
+  krt_write_complete(p);
+
+  if (job->err)
+  {
+    p->last_write_error = job->err;
+    log(L_WARN "%s: Kernel route operation %lu failed: %M", p->p.name, io->id, job->err);
+    if (!p->sys.closing)
+      krt_request_scan(p);
   }
 
-  return 0;
+  if (!p->sys.closing && latest && io->generation != config_generation)
+    krt_request_scan(p);
+  else if (!p->sys.closing && latest && job->add_len)
+  {
+    net *n = net_find(p->p.main_channel->table, &job->pending.dst.n);
+    if (n && n->routes && n->routes->id == job->rte_id)
+    {
+      if (job->err)
+        bmap_clear(&p->sync_map, job->rte_id);
+      else
+        bmap_set(&p->sync_map, job->rte_id);
+    }
+  }
+}
+
+static void
+bsd_route_write_free(struct io_job *io)
+{
+  xfree(io);
+}
+
+static struct bsd_route_write *
+bsd_new_route_write(struct krt_proto *p)
+{
+  struct bsd_route_write *job = xmalloc(sizeof(*job));
+  *job = (struct bsd_route_write) {
+    .job = { .run = bsd_route_write_run, .done = bsd_route_write_done, .free = bsd_route_write_free },
+    .proto = p,
+    .fd = p->sys.sk->fd,
+  };
+  return job;
+}
+
+static void
+bsd_merge_route(struct io_job *new_io, struct io_job *old_io)
+{
+  struct bsd_route_write *job = (void *) new_io;
+  struct bsd_route_write *old = (void *) old_io;
+  job->delete_len = old->delete_len;
+  if (old->delete_len)
+    memcpy(&job->delete_msg, &old->delete_msg, old->delete_len);
+}
+
+static bool
+bsd_try_coalesce(struct bsd_route_write *job, struct krt_pending_write *prev)
+{
+  if (!prev || prev->metric != job->pending.metric ||
+      !io_replace_pending(prev->request, &job->job, bsd_merge_route))
+    return false;
+
+  struct bsd_route_write *old = SKIP_BACK(struct bsd_route_write, pending, prev);
+  job->pending.request = prev->request;
+  krt_track_write(job->proto, &job->pending);
+  job->proto->sys.wrote_routes |= !!job->add_len;
+  bsd_route_write_free(&old->job);
+  return true;
+}
+
+static bool
+bsd_enqueue_route_write(struct bsd_route_write *job)
+{
+  struct krt_proto *p = job->proto;
+  bool track = !p->sys.closing && job->pending.dst.n.length;
+  struct krt_pending_write *prev = track ? krt_find_write(p, &job->pending.dst.n) : NULL;
+  if (bsd_try_coalesce(job, prev))
+    return true;
+
+  if (p->pending_writes < KRT_MAX_PENDING_WRITES)
+    job->pending.request = io_submit_job(p->p.pool, IO_QUEUE_KERNEL_WRITE, &job->job, NULL);
+  if (job->pending.request)
+  {
+    if (track)
+      krt_track_write(p, &job->pending);
+    p->pending_writes++;
+    p->sys.wrote_routes |= !!job->add_len;
+    return true;
+  }
+
+  if (prev)
+    krt_untrack_write(p, prev);
+  bsd_route_write_free(&job->job);
+  return false;
 }
 
 void
-krt_replace_rte(struct krt_proto *p, net *n UNUSED, rte *new, rte *old)
+krt_replace_rte(struct krt_proto *p, net *n, rte *new, rte *old)
 {
-  int err = 0;
+  if (p->sys.closing)
+    return;
 
+  struct bsd_route_write *job = bsd_new_route_write(p);
+  net_copy(&job->pending.dst.n, n->n.addr);
+  job->pending.metric = KRT_CF->sys.metric;
   if (old)
-    krt_send_route(p, RTM_DELETE, old);
-
-  if (new)
-    err = krt_send_route(p, RTM_ADD, new);
-
+    job->delete_len = krt_build_route(p, RTM_DELETE, old, &job->delete_msg);
   if (new)
   {
-    if (err < 0)
-      bmap_clear(&p->sync_map, new->id);
-    else
-      bmap_set(&p->sync_map, new->id);
+    bmap_clear(&p->sync_map, new->id);
+    job->add_len = krt_build_route(p, RTM_ADD, new, &job->add_msg);
+    job->rte_id = new->id;
   }
+
+  if (!job->add_len && !job->delete_len)
+    bsd_route_write_free(&job->job);
+  else if (!bsd_enqueue_route_write(job))
+    krt_request_scan(p);
 }
 
 #define SKIP(ARG...) do { DBG("KRT: Ignoring route - " ARG); return; } while(0)
+
+static void bsd_cleanup_route(struct krt_proto *p, struct ks_msg *msg);
 
 static void
 krt_read_route(struct ks_msg *msg, struct krt_proto *p, int scan)
@@ -528,6 +654,16 @@ krt_read_route(struct ks_msg *msg, struct krt_proto *p, int scan)
     src = KRT_SRC_ALIEN;
   else
     src = KRT_SRC_KERNEL;
+
+  if (!scan)
+    p->sys.route_generation++;
+
+  if (p->sys.closing)
+  {
+    if (scan && src == KRT_SRC_BIRD)
+      bsd_cleanup_route(p, msg);
+    return;
+  }
 
   net = net_get(p->p.main_channel->table, &ndst);
 
@@ -877,146 +1013,302 @@ krt_read_msg(struct proto *p, struct ks_msg *msg, int scan)
 
 /* Sysctl based scans */
 
-static byte *krt_buffer;
-static size_t krt_buflen, krt_bufmin;
-static struct proto *krt_buffer_owner;
+struct krt_bsd_scan_job {
+  struct io_job job;
+  int cmd, table;
+  int error;
+  byte *buf;
+  size_t len;
+};
 
-static byte *
-krt_buffer_update(struct proto *p, size_t *needed)
+struct krt_bsd_scan {
+  struct proto *proto;
+  struct krt_bsd_scan **slot;
+  struct io_request *request;
+  event *event;
+  byte *buf;
+  size_t len, pos;
+  u64 generation;
+  bool interfaces, cleanup_found;
+  int error;
+};
+
+static void
+bsd_cleanup_route(struct krt_proto *p, struct ks_msg *msg)
 {
-  size_t req = *needed;
+  static int seq;
+  uint len = msg->rtm.rtm_msglen;
+  if (!p->sys.scan || len < sizeof(struct rt_msghdr) || len > sizeof(*msg))
+    return;
 
-  if ((req > krt_buflen) ||
-      ((p == krt_buffer_owner) && (req < krt_bufmin)))
-  {
-    /* min buflen is 32 kB, step is 8 kB, or 128 kB if > 1 MB */
-    size_t step = (req < 0x100000) ? 0x2000 : 0x20000;
-    krt_buflen = (req < 0x6000) ? 0x8000 : (req + step);
-    krt_bufmin = (req < 0x8000) ? 0 : (req - 2*step);
+#ifdef KRT_USE_METRIC
+  if (KRT_CF->sys.metric && KRT_CF->sys.metric != msg->rtm.rtm_priority)
+    return;
+#endif
 
-    if (krt_buffer) 
-      mb_free(krt_buffer);
-    krt_buffer = mb_alloc(krt_pool, krt_buflen);
-    krt_buffer_owner = p;
-  }
-
-  *needed = krt_buflen;
-  return krt_buffer;
+  p->sys.scan->cleanup_found = true;
+  struct bsd_route_write *job = bsd_new_route_write(p);
+  job->delete_len = len;
+  memcpy(&job->delete_msg, msg, len);
+  job->delete_msg.rtm.rtm_type = RTM_DELETE;
+  job->delete_msg.rtm.rtm_flags &= ~RTF_DONE;
+  job->delete_msg.rtm.rtm_seq = seq++;
+  job->delete_msg.rtm.rtm_errno = 0;
+  bsd_enqueue_route_write(job);
 }
 
 static void
-krt_buffer_release(struct proto *p)
+krt_bsd_scan_run(struct io_job *io)
 {
-  if (p == krt_buffer_owner)
-  {
-    mb_free(krt_buffer);
-    krt_buffer = NULL;
-    krt_buflen = 0;
-    krt_buffer_owner = 0;
-  }
-}
-
-static void
-krt_sysctl_scan(struct proto *p, int cmd, int table_id)
-{
-  byte *buf, *next;
-  int mib[7], mcnt;
-  size_t needed;
-  struct ks_msg *m;
-  int retries = 3;
-  int rv;
-
-  mib[0] = CTL_NET;
-  mib[1] = PF_ROUTE;
-  mib[2] = 0;
-  mib[3] = 0; // Set AF to 0 for all available families
-  mib[4] = cmd;
-  mib[5] = 0;
-  mcnt = 6;
+  struct krt_bsd_scan_job *job = (void *) io;
+  int mib[7] = { CTL_NET, PF_ROUTE, 0, AF_UNSPEC, job->cmd, 0, job->table };
+  int mcnt = 6;
 
 #ifdef KRT_USE_SYSCTL_7
-  if (table_id >= 0)
-  {
-    mib[6] = table_id;
-    mcnt = 7;
-  }
+  if (job->table >= 0)
+    mcnt++;
 #endif
 
-#ifdef KRT_USE_SETFIB_SCAN
-  if (table_id > 0)
-    if (setfib(table_id) < 0)
+  for (uint attempt = 0; attempt < 4; attempt++)
+  {
+    size_t len = 0;
+    if (sysctl(mib, mcnt, NULL, &len, NULL, 0) < 0)
     {
-      log(L_ERR "KRT: setfib(%d) failed: %m", table_id);
+#ifdef __OpenBSD__
+      /* OpenBSD returns EINVAL for not yet used tables. */
+      if (errno == EINVAL && job->table > 0)
+        return;
+#endif
+      job->error = errno;
       return;
     }
-#endif
 
- try:
-  rv = sysctl(mib, mcnt, NULL, &needed, NULL, 0);
-  if (rv < 0)
-  {
-    /* OpenBSD returns EINVAL for not yet used tables */
-    if ((errno == EINVAL) && (table_id > 0))
-      goto exit;
+    if (!len)
+      return;
 
-    log(L_ERR "KRT: Route scan estimate failed: %m");
-    goto exit;
+    byte *buf = malloc(len);
+    if (!buf)
+    {
+      job->error = ENOMEM;
+      return;
+    }
+
+    if (!sysctl(mib, mcnt, buf, &len, NULL, 0))
+    {
+      job->buf = buf;
+      job->len = len;
+      return;
+    }
+
+    int error = errno;
+    free(buf);
+    if (error != ENOMEM)
+    {
+      job->error = error;
+      return;
+    }
   }
 
-  /* The table is empty */
-  if (needed == 0)
-    goto exit;
+  job->error = ENOMEM;
+}
 
-  buf = krt_buffer_update(p, &needed);
+static void
+krt_bsd_scan_cancel(struct krt_bsd_scan **slot)
+{
+  struct krt_bsd_scan *s = *slot;
+  if (!s)
+    return;
 
-  rv = sysctl(mib, mcnt, buf, &needed, NULL, 0);
-  if (rv < 0)
+  *slot = NULL;
+  rfree(s->request);
+  rfree(s->event);
+  free(s->buf);
+  xfree(s);
+}
+
+static void
+krt_bsd_scan_apply(void *data)
+{
+  struct krt_bsd_scan *s = data;
+  btime deadline = current_time_now() + 5 MS;
+  u64 generation = s->interfaces ? bsd_iface_generation : ((struct krt_proto *) s->proto)->sys.route_generation;
+  if (generation != s->generation)
   {
-    /* The buffer size changed since last sysctl ('needed' is not changed) */
-    if ((errno == ENOMEM) && retries--)
-      goto try;
-
-    log(L_ERR "KRT: Route scan failed: %m");
-    goto exit;
+    s->error = EAGAIN;
+    s->pos = s->len;
   }
 
-#ifdef KRT_USE_SETFIB_SCAN
-  if (table_id > 0)
-    if (setfib(0) < 0)
-      die("KRT: setfib(%d) failed: %m", 0);
-#endif
-
-  /* Process received messages */
-  for (next = buf; next < (buf + needed); next += m->rtm.rtm_msglen)
+  for (uint count = 0; s->pos < s->len; count++)
   {
-    m = (struct ks_msg *)next;
-    krt_read_msg(p, m, 1);
+    struct ks_msg *msg = (void *) (s->buf + s->pos);
+    size_t left = s->len - s->pos;
+    if (left < offsetof(struct rt_msghdr, rtm_type) + sizeof(msg->rtm.rtm_type) ||
+        msg->rtm.rtm_msglen < offsetof(struct rt_msghdr, rtm_type) + sizeof(msg->rtm.rtm_type) ||
+        msg->rtm.rtm_msglen > left)
+    {
+      s->error = EBADMSG;
+      break;
+    }
+    krt_read_msg(s->proto, msg, 1);
+    s->pos += msg->rtm.rtm_msglen;
+    if (count == 255 || current_time_now() >= deadline)
+    {
+      ev_schedule_work(s->event);
+      return;
+    }
   }
 
-  return;
+  struct proto *p = s->proto;
+  bool interfaces = s->interfaces;
+  bool cleanup_found = s->cleanup_found;
+  int error = s->error;
+  krt_bsd_scan_cancel(s->slot);
 
- exit:
-  krt_buffer_release(p);
+  if (error && error != EAGAIN)
+    log(L_WARN "%s: Incomplete kernel scan: %M", p->name, error);
 
-#ifdef KRT_USE_SETFIB_SCAN
-  if (table_id > 0)
-    if (setfib(0) < 0)
-      die("KRT: setfib(%d) failed: %m", 0);
-#endif
+  if (!interfaces)
+  {
+    struct krt_proto *krt = (void *) p;
+    if (krt->sys.closing)
+    {
+      krt->scanning = false;
+      if (!error && !cleanup_found)
+        krt->sys.cleanup = false;
+      if (error)
+        krt->last_write_error = error;
+      tm_start(krt->sys.cleanup_timer, error ? 2 S : 10 MS);
+    }
+    else
+      krt_scan_complete(krt, !error);
+  }
+  else if (!error)
+    if_end_update();
+  else
+  {
+    struct iface *i;
+    WALK_LIST(i, iface_list)
+      if_end_partial_update(i);
+    kif_request_scan();
+  }
+}
+
+static void
+krt_bsd_scan_done(struct io_job *io, void *data)
+{
+  struct krt_bsd_scan_job *job = (void *) io;
+  struct krt_bsd_scan *s = data;
+  s->request = NULL;
+  s->buf = job->buf;
+  s->len = job->len;
+  s->error = job->error;
+  job->buf = NULL;
+
+  if (s->interfaces && !s->error)
+    if_start_update();
+
+  ev_schedule_work(s->event);
+}
+
+static void
+krt_bsd_scan_free(struct io_job *io)
+{
+  struct krt_bsd_scan_job *job = (void *) io;
+  free(job->buf);
+  xfree(job);
+}
+
+static void
+krt_bsd_scan_start(struct proto *p, struct krt_bsd_scan **slot, int cmd, int table)
+{
+  if (*slot)
+    return;
+
+  struct krt_bsd_scan_job *job = xmalloc(sizeof(*job));
+  *job = (struct krt_bsd_scan_job) {
+    .job = { .run = krt_bsd_scan_run, .done = krt_bsd_scan_done, .free = krt_bsd_scan_free },
+    .cmd = cmd,
+    .table = table,
+  };
+
+  struct krt_bsd_scan *s = xmalloc(sizeof(*s));
+  *s = (struct krt_bsd_scan) { .proto = p, .slot = slot, .interfaces = cmd == NET_RT_IFLIST };
+  s->generation = s->interfaces ? bsd_iface_generation : ((struct krt_proto *) p)->sys.route_generation;
+  s->event = ev_new_init(krt_pool, krt_bsd_scan_apply, s);
+  *slot = s;
+
+  s->request = io_submit_job(krt_pool, IO_QUEUE_KERNEL, &job->job, s);
+  if (!s->request)
+  {
+    s->error = errno;
+    xfree(job);
+    ev_schedule_work(s->event);
+  }
 }
 
 void
 krt_do_scan(struct krt_proto *p)
 {
-  krt_sysctl_scan(&p->p, NET_RT_DUMP, KRT_CF->sys.table_id);
+  krt_bsd_scan_start(&p->p, &p->sys.scan, NET_RT_DUMP, KRT_CF->sys.table_id);
+}
+
+static void
+bsd_cleanup_tick(timer *t)
+{
+  struct krt_proto *p = t->data;
+  if (p->pending_writes || p->scanning)
+  {
+    tm_start(t, 50 MS);
+    return;
+  }
+
+  if (!p->sys.cleanup)
+  {
+    krt_shutdown_complete(p);
+    return;
+  }
+
+  p->scanning = true;
+  krt_do_scan(p);
+}
+
+void
+krt_sys_begin_shutdown(struct krt_proto *p, bool flush)
+{
+  krt_bsd_scan_cancel(&p->sys.scan);
+  p->sys.closing = true;
+  p->sys.cleanup = flush && (p->initialized || p->sys.wrote_routes);
+  p->sys.cleanup_timer = tm_new_init(p->p.pool, bsd_cleanup_tick, p, 0, 0);
+  tm_start(p->sys.cleanup_timer, 0);
 }
 
 void
 kif_do_scan(struct kif_proto *p)
 {
-  if_start_update();
-  krt_sysctl_scan(&p->p, NET_RT_IFLIST, -1);
-  if_end_update();
+  /* The first device scan supplies addresses for choosing an automatic router ID. */
+  if (!io_loop_running || !config->router_id)
+  {
+    struct krt_bsd_scan_job job = { .cmd = NET_RT_IFLIST, .table = -1 };
+    krt_bsd_scan_run(&job.job);
+    if (job.error)
+    {
+      log(L_WARN "KRT: Cannot read local interfaces: %M", job.error);
+      return;
+    }
+
+    if_start_update();
+    for (size_t pos = 0; pos < job.len; )
+    {
+      struct ks_msg *msg = (void *) (job.buf + pos);
+      krt_read_msg(&p->p, msg, 1);
+      pos += msg->rtm.rtm_msglen;
+    }
+    if_end_update();
+    free(job.buf);
+    return;
+  }
+
+  krt_bsd_scan_start(&p->p, &p->sys.scan, NET_RT_IFLIST, -1);
 }
 
 
@@ -1031,7 +1323,12 @@ krt_sock_hook(sock *sk, uint size UNUSED)
   if (l <= 0)
     log(L_ERR "krt-sock: read failed");
   else
+  {
+    if (msg.rtm.rtm_type == RTM_IFINFO || msg.rtm.rtm_type == RTM_NEWADDR ||
+        msg.rtm.rtm_type == RTM_DELADDR || msg.rtm.rtm_type == RTM_IFANNOUNCE)
+      bsd_iface_generation++;
     krt_read_msg((struct proto *) sk->data, &msg, 0);
+  }
 
   return 0;
 }
@@ -1115,6 +1412,11 @@ krt_sys_start(struct krt_proto *p)
 
   krt_table_cf[id/32][!!(p->af == AF_INET6)] |= (1 << (id%32));
 
+  p->sys.closing = false;
+  p->sys.cleanup = false;
+  p->sys.wrote_routes = false;
+  p->sys.cleanup_timer = NULL;
+
   krt_table_map[KRT_CF->sys.table_id][!!(p->af == AF_INET6)] = p;
 
   krt_sock_open_shared();
@@ -1133,7 +1435,7 @@ krt_sys_shutdown(struct krt_proto *p)
 
   krt_table_map[KRT_CF->sys.table_id][!!(p->af == AF_INET6)] = NULL;
 
-  krt_buffer_release(&p->p);
+  krt_bsd_scan_cancel(&p->sys.scan);
 }
 
 #else
@@ -1151,6 +1453,11 @@ krt_sys_start(struct krt_proto *p)
 
   krt_table_cf[id/32][!!(p->af == AF_INET6)] |= (1 << (id%32));
 
+  p->sys.closing = false;
+  p->sys.cleanup = false;
+  p->sys.wrote_routes = false;
+  p->sys.cleanup_timer = NULL;
+
   p->sys.sk = krt_sock_open(p->p.pool, p, KRT_CF->sys.table_id);
   return 1;
 }
@@ -1163,7 +1470,7 @@ krt_sys_shutdown(struct krt_proto *p)
   rfree(p->sys.sk);
   p->sys.sk = NULL;
 
-  krt_buffer_release(&p->p);
+  krt_bsd_scan_cancel(&p->sys.scan);
 }
 
 #endif /* KRT_SHARED_SOCKET */
@@ -1207,7 +1514,7 @@ kif_sys_start(struct kif_proto *p UNUSED)
 void
 kif_sys_shutdown(struct kif_proto *p)
 {
-  krt_buffer_release(&p->p);
+  krt_bsd_scan_cancel(&p->sys.scan);
 }
 
 int

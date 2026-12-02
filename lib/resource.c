@@ -13,6 +13,7 @@
 
 #include "nest/bird.h"
 #include "lib/resource.h"
+#include "lib/timer.h"
 #include "lib/string.h"
 
 /**
@@ -217,10 +218,183 @@ rdump(struct dump_request *dreq, void *res)
 
 void page_dump(struct dump_request *req);
 
-void resource_dump(struct dump_request *req)
+/* A resource in each visited pool marks the next child. If the pool disappears
+ * while the dump is paused, freeing the marker also invalidates the frame. */
+struct resource_dump_frame {
+  struct resource_dump_frame *parent;
+  resource *marker;
+  uint indent;
+};
+
+struct resource_dump_marker {
+  resource r;
+  struct resource_dump_frame *frame;
+};
+
+static void
+resource_dump_marker_free(resource *r)
 {
-  rdump(req, &root_pool);
-  page_dump(req);
+  struct resource_dump_marker *marker = (void *) r;
+  marker->frame->marker = NULL;
+}
+
+static void
+resource_dump_marker_show(struct dump_request *dreq UNUSED, resource *r UNUSED)
+{
+  RDUMP("(diagnostic cursor)\n");
+}
+
+static const struct resclass resource_dump_marker_class = {
+  .name = "Resource dump cursor",
+  .size = sizeof(struct resource_dump_marker),
+  .free = resource_dump_marker_free,
+  .dump = resource_dump_marker_show,
+};
+
+static struct resource_dump_frame *
+resource_dump_enter(struct dump_request *dreq, pool *p, struct resource_dump_frame *parent)
+{
+  uint indent = parent ? parent->indent + 3 : 0;
+  RDUMP("%*s%p Pool %s\n", indent, "", p, p->name);
+
+  struct resource_dump_frame *frame = xmalloc(sizeof(*frame));
+  struct resource_dump_marker *marker = ralloc(NULL, &resource_dump_marker_class);
+  *frame = (struct resource_dump_frame) { .parent = parent, .marker = &marker->r, .indent = indent };
+  marker->frame = frame;
+  add_head(&p->inside, &marker->r.n);
+  return frame;
+}
+
+static struct resource_dump_frame *
+resource_dump_pop(struct resource_dump_frame *frame)
+{
+  struct resource_dump_frame *parent = frame->parent;
+  rfree(frame->marker);
+  xfree(frame);
+  return parent;
+}
+
+static void
+resource_dump_cursor_free(void *data)
+{
+  struct resource_dump_frame *frame = data;
+  while (frame)
+    frame = resource_dump_pop(frame);
+}
+
+static void
+resource_dump_step(struct dump_request *dreq)
+{
+  struct resource_dump_frame *frame = dreq->cursor;
+  if (!frame)
+  {
+    frame = resource_dump_enter(dreq, &root_pool, NULL);
+    dreq->free_cursor = resource_dump_cursor_free;
+  }
+
+  while (frame)
+  {
+    if (dump_yield(dreq, current_time_now()))
+    {
+      dreq->cursor = frame;
+      return;
+    }
+
+    resource *marker = frame->marker;
+    if (!marker || !NODE_VALID(marker->n.next))
+    {
+      frame = resource_dump_pop(frame);
+      continue;
+    }
+
+    resource *next = (void *) marker->n.next;
+    rem_node(&marker->n);
+    insert_node(&marker->n, &next->n);
+
+    if (next->class == &pool_class)
+      frame = resource_dump_enter(dreq, (pool *) next, frame);
+    else if (next->class != &resource_dump_marker_class)
+    {
+      dreq->indent = frame->indent + 3;
+      rdump(dreq, next);
+    }
+  }
+  dreq->indent = 0;
+  dreq->cursor = NULL;
+  dreq->free_cursor = NULL;
+}
+
+void
+resource_dump(struct dump_request *dreq)
+{
+  if (dreq->deadline)
+  {
+    if (!dreq->cursor || dreq->free_cursor == resource_dump_cursor_free)
+      resource_dump_step(dreq);
+    if (dreq->paused)
+      return;
+  }
+  else
+    rdump(dreq, &root_pool);
+
+  page_dump(dreq);
+}
+
+static void
+dump_list_release(void *data)
+{
+  struct dump_list_cursor *cursor = data;
+  struct dump_list_cursor **p = cursor->owner;
+  while (*p != cursor)
+    p = &(*p)->link;
+  *p = cursor->link;
+  xfree(cursor);
+}
+
+struct dump_list_cursor *
+dump_list_start(struct dump_request *dreq, struct dump_list_cursor **owner, list *head)
+{
+  struct dump_list_cursor *cursor = xmalloc(sizeof(*cursor));
+  *cursor = (struct dump_list_cursor) { .owner = owner, .link = *owner, .next = HEAD(*head) };
+  *owner = cursor;
+  dreq->cursor = cursor;
+  dreq->free_cursor = dump_list_release;
+  return cursor;
+}
+
+node *
+dump_list_next(struct dump_request *dreq, struct dump_list_cursor *cursor)
+{
+  node *n = cursor->next;
+  if (!NODE_VALID(n) || dump_yield(dreq, current_time_now()))
+    return NULL;
+  cursor->next = n->next;
+  return n;
+}
+
+void
+dump_list_removed(struct dump_list_cursor *cursor, node *n)
+{
+  for (; cursor; cursor = cursor->link)
+  {
+    if (cursor->next == n)
+      cursor->next = n->next;
+    if (cursor->child == n)
+      cursor->child = n->next;
+    if (cursor->item == n)
+    {
+      cursor->item = cursor->child = NULL;
+      cursor->offset = 0;
+    }
+  }
+}
+
+void
+dump_list_end(struct dump_request *dreq)
+{
+  dump_list_release(dreq->cursor);
+  dreq->cursor = NULL;
+  dreq->free_cursor = NULL;
 }
 
 struct resmem

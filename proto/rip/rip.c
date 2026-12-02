@@ -109,12 +109,14 @@ rip_add_rte(struct rip_proto *p, struct rip_rte **rp, struct rip_rte *src)
 }
 
 static inline void
-rip_remove_rte(struct rip_proto *p UNUSED, struct rip_rte **rp)
+rip_remove_rte(struct rip_proto *p, struct rip_rte **rp)
 {
   struct rip_rte *rt = *rp;
 
   rip_unlock_neighbor(rt->from);
 
+  if (p->p.dumps)
+    proto_dump_remove(&p->p, rt);
   *rp = rt->next;
   SL_FREE(p->rte_slab, rt);
 }
@@ -731,6 +733,8 @@ rip_remove_iface(struct rip_proto *p, struct rip_iface *ifa)
 
   TRACE(D_EVENTS, "Removing interface %s", ifa->iface->name);
 
+  if (p->p.dumps)
+    proto_dump_remove(&p->p, NODE_IN(p->iface_list, ifa));
   LIST_REMOVE(p->iface_list, ifa);
 
   rfree(ifa->sk);
@@ -958,6 +962,8 @@ rip_timer(timer *t)
     if (!en->valid && !en->routes)
     {
       FIB_ITERATE_PUT(&fit);
+      if (p->p.dumps)
+	proto_dump_remove(&p->p, en);
       fib_delete(&p->rtable, en);
       goto loop;
     }
@@ -1302,32 +1308,109 @@ rip_show_neighbors(struct proto *P, const char *iff)
   }
 }
 
+struct rip_dump_cursor {
+  struct fib *fib;
+  struct fib_iterator iter;
+  struct rip_entry *entry;
+  struct rip_rte *route;
+  node *iface;
+  uint index;
+};
+
+static void
+rip_dump_free(void *data)
+{
+  struct rip_dump_cursor *cursor = data;
+  if (cursor->fib)
+    FIB_ITERATE_UNLINK(&cursor->iter, cursor->fib);
+  mb_free(cursor);
+}
+
+static void
+rip_dump_remove(void *data, const void *object)
+{
+  struct rip_dump_cursor *cursor = data;
+  if (cursor->entry == object)
+  {
+    cursor->entry = NULL;
+    cursor->route = NULL;
+  }
+  else if (cursor->route == object)
+    cursor->route = cursor->route->next;
+  else if (cursor->iface == object)
+    cursor->iface = cursor->iface->next;
+}
+
 static void
 rip_dump(struct proto *P, struct dump_request *dreq)
 {
   struct rip_proto *p = (struct rip_proto *) P;
-  int i;
-
-  i = 0;
-  FIB_WALK(&p->rtable, struct rip_entry, en)
+  struct rip_dump_cursor *cursor = dreq->cursor;
+  if (!cursor)
   {
-    RDUMP("RIP: entry #%d: %N via %I dev %s valid %d metric %d age %t\n",
-	  i++, en->n.addr, en->next_hop, en->iface ? en->iface->name : "(null)",
-	  en->valid, en->metric, current_time() - en->changed);
-
-    for (struct rip_rte *e = en->routes; e; e = e->next)
-      RDUMP("RIP:   via %I metric %d expires %t\n",
-	    e->next_hop, e->metric, e->expires - current_time());
+    cursor = dreq->cursor = mb_allocz(&root_pool, sizeof(*cursor));
+    dreq->free_cursor = rip_dump_free;
+    cursor->fib = &p->rtable;
+    FIB_ITERATE_INIT(&cursor->iter, cursor->fib);
   }
-  FIB_WALK_END;
 
-  i = 0;
-  LIST_WALK(p->iface_list, ifa)
+  if (cursor->fib)
   {
-    RDUMP("RIP: interface #%d: %s, %I, up = %d, busy = %d\n",
-	  i++, ifa->iface->name, ifa->sk ? ifa->sk->daddr : IPA_NONE,
+    FIB_ITERATE_START(cursor->fib, &cursor->iter, struct rip_entry, en)
+    {
+      if (!cursor->entry)
+      {
+	if (dump_yield(dreq, current_time_now()))
+	{
+	  FIB_ITERATE_PUT(&cursor->iter);
+	  return;
+	}
+
+	RDUMP("RIP: entry #%u: %N via %I dev %s valid %d metric %d age %t\n",
+	      cursor->index++, en->n.addr, en->next_hop, en->iface ? en->iface->name : "(null)",
+	      en->valid, en->metric, current_time() - en->changed);
+	cursor->entry = en;
+	cursor->route = en->routes;
+      }
+
+      while (cursor->route)
+      {
+	if (dump_yield(dreq, current_time_now()))
+	{
+	  FIB_ITERATE_PUT(&cursor->iter);
+	  return;
+	}
+
+	struct rip_rte *e = cursor->route;
+	cursor->route = e->next;
+	RDUMP("RIP:   via %I metric %d expires %t\n",
+	      e->next_hop, e->metric, e->expires - current_time());
+      }
+
+      cursor->entry = NULL;
+    }
+    FIB_ITERATE_END;
+
+    cursor->fib = NULL;
+    cursor->iface = HEAD(p->iface_list.list);
+    cursor->index = 0;
+  }
+
+  while (NODE_VALID(cursor->iface))
+  {
+    if (dump_yield(dreq, current_time_now()))
+      return;
+
+    struct rip_iface *ifa = NODE_OUT(p->iface_list, cursor->iface);
+    cursor->iface = cursor->iface->next;
+    RDUMP("RIP: interface #%u: %s, %I, up = %d, busy = %d\n",
+	  cursor->index++, ifa->iface->name, ifa->sk ? ifa->sk->daddr : IPA_NONE,
 	  ifa->up, ifa->tx_active);
   }
+
+  rip_dump_free(cursor);
+  dreq->cursor = NULL;
+  dreq->free_cursor = NULL;
 }
 
 
@@ -1342,6 +1425,7 @@ struct protocol proto_rip = {
   .postconfig =		rip_postconfig,
   .init =		rip_init,
   .dump =		rip_dump,
+  .dump_remove =	rip_dump_remove,
   .start =		rip_start,
   .shutdown =		rip_shutdown,
   .reconfigure =	rip_reconfigure,

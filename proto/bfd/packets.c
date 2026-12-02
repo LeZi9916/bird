@@ -53,10 +53,10 @@ struct bfd_crypto_auth
 #define DROP(DSC,VAL) do { err_dsc = DSC; err_val = VAL; goto drop; } while(0)
 
 #define LOG_PKT(msg, args...) \
-  log(L_REMOTE "%s: " msg, p->p.name, args)
+  log(L_REMOTE "%s: " msg, p->worker_name, args)
 
 #define LOG_PKT_AUTH(msg, args...) \
-  log(L_AUTH "%s: " msg, p->p.name, args)
+  log(L_AUTH "%s: " msg, p->worker_name, args)
 
 
 static inline u8 bfd_pack_vdiag(u8 version, u8 diag)
@@ -116,7 +116,7 @@ bfd_fill_authentication(struct bfd_proto *p, struct bfd_session *s, struct bfd_c
   if (!pass)
   {
     /* FIXME: This should not happen */
-    log(L_ERR "%s: No suitable password found for authentication", p->p.name);
+    log(L_ERR "%s: No suitable password found for authentication", p->worker_name);
     return;
   }
 
@@ -158,7 +158,7 @@ bfd_fill_authentication(struct bfd_proto *p, struct bfd_session *s, struct bfd_c
       s->tx_csn_time = new_time;
     }
 
-    DBG("[%I] CSN: %u\n", s->addr, s->last_tx_csn);
+    DBG("[%I] CSN: %u\n", s->addr, s->tx_csn);
 
     auth->type = cf->auth_type;
     auth->length = sizeof(struct bfd_crypto_auth) + hash_len;
@@ -311,9 +311,9 @@ bfd_send_ctl(struct bfd_proto *p, struct bfd_session *s, int final)
     bfd_fill_authentication(p, s, pkt);
 
   if (sk->tbuf != sk->tpos)
-    log(L_WARN "%s: Old packet overwritten in TX buffer", p->p.name);
+    log(L_WARN "%s: Old packet overwritten in TX buffer", p->worker_name);
 
-  TRACE(D_PACKETS, "Sending CTL to %I [%s%s]", s->addr,
+  BFD_TRACE(D_PACKETS, "Sending CTL to %I [%s%s]", s->addr,
 	bfd_state_names[s->loc_state], bfd_format_flags(pkt->flags, fb));
 
   sk_send_to(sk, pkt->length, s->addr, sk->dport);
@@ -396,7 +396,7 @@ bfd_rx_hook(sock *sk, uint len)
   s->rem_min_rx_int = ntohl(pkt->req_min_rx_int);
   s->rem_detect_mult = pkt->detect_mult;
 
-  TRACE(D_PACKETS, "CTL received from %I [%s%s]", sk->faddr,
+  BFD_TRACE(D_PACKETS, "CTL received from %I [%s%s]", sk->faddr,
 	bfd_state_names[s->rem_state], bfd_format_flags(pkt->flags, fb));
 
   bfd_session_process_ctl(s, pkt->flags, old_tx_int, old_rx_int);
@@ -411,19 +411,17 @@ static void
 bfd_err_hook(sock *sk, int err)
 {
   struct bfd_proto *p = sk->data;
-  log(L_ERR "%s: Socket error: %m", p->p.name, err);
+  log(L_ERR "%s: Socket error: %m", p->worker_name, err);
 }
 
 sock *
 bfd_open_rx_sk(struct bfd_proto *p, int multihop, int af)
 {
-  struct bfd_config *cf = (struct bfd_config *) (p->p.cf);
-
   sock *sk = sk_new(p->tpool);
   sk->type = SK_UDP;
   sk->subtype = af;
   sk->sport = !multihop ? BFD_CONTROL_PORT : BFD_MULTI_CTL_PORT;
-  sk->vrf = p->p.vrf;
+  sk->vrf = p->worker_vrf;
   sk->data = p;
 
   sk->rbsize = BFD_MAX_LEN;
@@ -435,7 +433,7 @@ bfd_open_rx_sk(struct bfd_proto *p, int multihop, int af)
   sk->priority = sk_priority_control;
   sk->flags = SKF_THREAD | SKF_LADDR_RX | (!multihop ? SKF_TTL_RX : 0);
 
-  if (cf->zero_udp6_checksum_rx)
+  if (p->zero_udp6_checksum_rx)
     sk->flags |= SKF_UDP6_NO_CSUM_RX;
 
   if (sk_open(sk) < 0)
@@ -445,7 +443,7 @@ bfd_open_rx_sk(struct bfd_proto *p, int multihop, int af)
   return sk;
 
 err:
-  sk_log_error(sk, p->p.name);
+  sk_log_error(sk, p->worker_name);
   rfree(sk);
   return NULL;
 }
@@ -453,14 +451,12 @@ err:
 sock *
 bfd_open_rx_sk_bound(struct bfd_proto *p, ip_addr local, struct iface *ifa)
 {
-  struct bfd_config *cf = (struct bfd_config *) (p->p.cf);
-
   sock *sk = sk_new(p->tpool);
   sk->type = SK_UDP;
   sk->saddr = local;
   sk->sport = ifa ? BFD_CONTROL_PORT : BFD_MULTI_CTL_PORT;
   sk->iface = ifa;
-  sk->vrf = p->p.vrf;
+  sk->vrf = p->worker_vrf;
   sk->data = p;
 
   sk->rbsize = BFD_MAX_LEN;
@@ -472,7 +468,7 @@ bfd_open_rx_sk_bound(struct bfd_proto *p, ip_addr local, struct iface *ifa)
   sk->priority = sk_priority_control;
   sk->flags = SKF_THREAD | SKF_BIND | (ifa ? SKF_TTL_RX : 0);
 
-  if (cf->zero_udp6_checksum_rx)
+  if (p->zero_udp6_checksum_rx)
     sk->flags |= SKF_UDP6_NO_CSUM_RX;
 
   if (sk_open(sk) < 0)
@@ -482,7 +478,7 @@ bfd_open_rx_sk_bound(struct bfd_proto *p, ip_addr local, struct iface *ifa)
   return sk;
 
 err:
-  sk_log_error(sk, p->p.name);
+  sk_log_error(sk, p->worker_name);
   rfree(sk);
   return NULL;
 }
@@ -495,7 +491,7 @@ bfd_open_tx_sk(struct bfd_proto *p, ip_addr local, struct iface *ifa)
   sk->saddr = local;
   sk->dport = ifa ? BFD_CONTROL_PORT : BFD_MULTI_CTL_PORT;
   sk->iface = ifa;
-  sk->vrf = p->p.vrf;
+  sk->vrf = p->worker_vrf;
   sk->data = p;
 
   sk->tbsize = BFD_MAX_LEN;
@@ -514,7 +510,7 @@ bfd_open_tx_sk(struct bfd_proto *p, ip_addr local, struct iface *ifa)
   return sk;
 
 err:
-  sk_log_error(sk, p->p.name);
+  sk_log_error(sk, p->worker_name);
   rfree(sk);
   return NULL;
 }

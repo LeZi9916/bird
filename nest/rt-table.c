@@ -119,6 +119,7 @@
 pool *rt_table_pool;
 
 static slab *rte_slab;
+static struct rte_reader *route_readers;
 linpool *rte_update_pool;
 
 list routing_tables;
@@ -1369,6 +1370,8 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
 	      rte_free_quick(new);
 	      return;
 	    }
+	  if (route_readers)
+	    rte_readers_update(old, old->next);
 	  *k = old->next;
 	  table->rt_count--;
 	  break;
@@ -1529,6 +1532,8 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
 
 	      /* And relink it */
 	      rte *best = *bp;
+	      if (route_readers && (bp != &net->routes))
+		rte_readers_update(best, best->next);
 	      *bp = best->next;
 	      best->next = net->routes;
 	      net->routes = best;
@@ -1935,17 +1940,166 @@ rt_modify_stale(rtable *t, struct channel *c)
 /**
  * rte_dump - dump a route
  * @e: &rte to be dumped
+ * @n: network under which the route is stored
  *
  * This functions dumps contents of a &rte to debug output.
  */
 void
-rte_dump(struct dump_request *dreq, rte *e)
+rte_dump(struct dump_request *dreq, rte *e, net *n)
 {
-  net *n = e->net;
   RDUMP("%-1N ", n->n.addr);
   RDUMP("PF=%02x ", e->pflags);
   rta_dump(dreq, e->attrs);
   RDUMP("\n");
+}
+
+static void
+rt_dump_sync(struct dump_request *dreq, rtable *t)
+{
+  RDUMP("Dump of routing table <%s>\n", t->name);
+#ifdef DEBUGGING
+  fib_check(&t->fib);
+#endif
+  FIB_WALK(&t->fib, net, n)
+    {
+      rte *e;
+      for(e=n->routes; e; e=e->next)
+	rte_dump(dreq, e, n);
+    }
+  FIB_WALK_END;
+  RDUMP("\n");
+}
+
+struct rt_dump_cursor {
+  struct rte_reader reader;
+  rtable *table;
+  struct fib_iterator iter;
+  net_addr *key;
+  uint key_size;
+  bool resume_prefix;
+};
+
+/* Registered readers can yield without keeping a removed route alive. */
+void
+rte_reader_start(struct rte_reader *reader)
+{
+  *reader = (struct rte_reader) { .next = route_readers };
+  route_readers = reader;
+}
+
+void
+rte_reader_stop(struct rte_reader *reader)
+{
+  struct rte_reader **p = &route_readers;
+  while (*p != reader)
+    p = &(*p)->next;
+  *p = reader->next;
+}
+void
+rte_readers_update(rte *old, rte *next)
+{
+  for (struct rte_reader *cursor = route_readers; cursor; cursor = cursor->next)
+    if (cursor->route == old)
+      cursor->route = next;
+}
+
+static void
+rt_dump_cursor_free(void *data)
+{
+  struct rt_dump_cursor *cursor = data;
+  rte_reader_stop(&cursor->reader);
+
+  if (cursor->table)
+  {
+    FIB_ITERATE_UNLINK(&cursor->iter, &cursor->table->fib);
+    rt_unlock_table(cursor->table);
+  }
+  if (cursor->key)
+    mb_free(cursor->key);
+  mb_free(cursor);
+}
+
+static void
+rt_dump_next_table(struct dump_request *dreq, struct rt_dump_cursor *cursor, rtable *next)
+{
+  if (next)
+    rt_lock_table(next);
+  if (cursor->table)
+    rt_unlock_table(cursor->table);
+
+  cursor->table = next;
+  cursor->reader.route = NULL;
+  cursor->resume_prefix = false;
+  if (next)
+  {
+    RDUMP("Dump of routing table <%s>\n", next->name);
+    FIB_ITERATE_INIT(&cursor->iter, &next->fib);
+  }
+}
+
+static void
+rt_dump_tables_step(struct dump_request *dreq, rtable *first, bool single_table)
+{
+  struct rt_dump_cursor *cursor = dreq->cursor;
+  if (!cursor)
+  {
+    cursor = dreq->cursor = mb_allocz(&root_pool, sizeof(*cursor));
+    dreq->free_cursor = rt_dump_cursor_free;
+    rte_reader_start(&cursor->reader);
+    rt_dump_next_table(dreq, cursor, first);
+  }
+
+  while (cursor->table)
+  {
+    struct fib *fib = &cursor->table->fib;
+    FIB_ITERATE_START(fib, &cursor->iter, net, n)
+    {
+      if (!cursor->resume_prefix || !net_equal(n->n.addr, cursor->key))
+      {
+        cursor->resume_prefix = false;
+        if (dump_yield(dreq, current_time_now()))
+        {
+          FIB_ITERATE_PUT(&cursor->iter);
+          return;
+        }
+        cursor->reader.route = n->routes;
+      }
+
+      while (cursor->reader.route)
+      {
+        if (dump_yield(dreq, current_time_now()))
+        {
+          if (n->n.addr->length > cursor->key_size)
+          {
+            if (cursor->key)
+              mb_free(cursor->key);
+            cursor->key_size = n->n.addr->length;
+            cursor->key = mb_alloc(&root_pool, cursor->key_size);
+          }
+          memcpy(cursor->key, n->n.addr, n->n.addr->length);
+          cursor->resume_prefix = true;
+          FIB_ITERATE_PUT(&cursor->iter);
+          return;
+        }
+        rte *route = cursor->reader.route;
+        cursor->reader.route = route->next;
+        rte_dump(dreq, route, n);
+      }
+      cursor->resume_prefix = false;
+    }
+    FIB_ITERATE_END;
+    FIB_ITERATE_PUT_END(&cursor->iter);
+    RDUMP("\n");
+    node *n = cursor->table->n.next;
+    rtable *next = !single_table && NODE_VALID(n) ? SKIP_BACK(rtable, n, n) : NULL;
+    rt_dump_next_table(dreq, cursor, next);
+    if (cursor->table && dump_yield(dreq, current_time_now()))
+      return;
+  }
+
+  rt_dump_cursor_free(cursor);
+  dreq->cursor = NULL;
+  dreq->free_cursor = NULL;
 }
 
 /**
@@ -1957,18 +2111,10 @@ rte_dump(struct dump_request *dreq, rte *e)
 void
 rt_dump(struct dump_request *dreq, rtable *t)
 {
-  RDUMP("Dump of routing table <%s>\n", t->name);
-#ifdef DEBUGGING
-  fib_check(&t->fib);
-#endif
-  FIB_WALK(&t->fib, net, n)
-    {
-      rte *e;
-      for(e=n->routes; e; e=e->next)
-	rte_dump(dreq, e);
-    }
-  FIB_WALK_END;
-  RDUMP("\n");
+  if (dreq->deadline)
+    rt_dump_tables_step(dreq, t, true);
+  else
+    rt_dump_sync(dreq, t);
 }
 
 /**
@@ -1979,11 +2125,19 @@ rt_dump(struct dump_request *dreq, rtable *t)
 void
 rt_dump_all(struct dump_request *dreq)
 {
+  if (dreq->deadline)
+  {
+    node *n = HEAD(routing_tables);
+    rtable *first = NODE_VALID(n) ? SKIP_BACK(rtable, n, n) : NULL;
+    rt_dump_tables_step(dreq, first, false);
+    return;
+  }
+
   rtable *t;
   node *n;
 
   WALK_LIST2(t, n, routing_tables, n)
-    rt_dump(dreq, t);
+    rt_dump_sync(dreq, t);
 }
 
 static inline void
@@ -2877,6 +3031,8 @@ rt_next_hop_update_net(rtable *tab, net *n)
 
     if (new)
       {
+	if (route_readers)
+	  rte_readers_update(e, new);
 	*k = new;
 
 	rte_trace_in(D_ROUTES, new->sender, new, "updated");
@@ -2912,6 +3068,8 @@ rt_next_hop_update_net(rtable *tab, net *n)
   new = *new_best;
   if (new != n->routes)
     {
+      if (route_readers)
+	rte_readers_update(new, new->next);
       *new_best = new->next;
       new->next = n->routes;
       n->routes = new;
@@ -3388,6 +3546,8 @@ rte_update_in(struct channel *c, const net_addr *n, rte *new, struct rte_src *sr
 	c->reload_next_rte = old->next;
 
       /* Remove the old rte */
+      if (route_readers)
+	rte_readers_update(old, old->next);
       *pos = old->next;
       tab->rt_count--;
       break;
@@ -3579,6 +3739,8 @@ again:
     {
       if (all || (e->flags & (REF_STALE | REF_DISCARD)))
       {
+	if (route_readers)
+	  rte_readers_update(e, e->next);
 	*ee = e->next;
 	rte_free_quick(e);
 	t->rt_count--;
@@ -3646,6 +3808,8 @@ rte_update_out(struct channel *c, const net_addr *n, rte *new, rte *old0, int re
       }
 
       /* Remove the old rte */
+      if (route_readers)
+	rte_readers_update(old, old->next);
       *pos = old->next;
       rte_free_quick(old);
       tab->rt_count--;

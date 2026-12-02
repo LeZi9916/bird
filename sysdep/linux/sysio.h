@@ -220,7 +220,7 @@ sk_get_ao_keys_num(sock *s)
 }
 
 static int
-sk_get_ao_keys(sock *s, struct tcp_ao_getsockopt_ext **keys, int *keys_num)
+sk_get_ao_keys(sock *s, struct tcp_ao_getsockopt_ext **keys, int *keys_num, bool owned)
 {
   *keys = NULL;
   *keys_num = 0;
@@ -229,7 +229,9 @@ sk_get_ao_keys(sock *s, struct tcp_ao_getsockopt_ext **keys, int *keys_num)
   if (num < 1)
     return num;
 
-  *keys = tmp_allocz(num * sizeof(struct tcp_ao_getsockopt_ext));
+  *keys = owned ? calloc(num, sizeof(**keys)) : tmp_allocz(num * sizeof(**keys));
+  if (!*keys)
+    ERR("TCP_AO_GET_KEYS");
   (*keys)[0].nkeys = num;
   (*keys)[0].get_all = 1;
 
@@ -239,7 +241,7 @@ sk_get_ao_keys(sock *s, struct tcp_ao_getsockopt_ext **keys, int *keys_num)
   if (getsockopt(s->fd, IPPROTO_TCP, TCP_AO_GET_KEYS, *keys, &len) < 0)
     ERR("TCP_AO_GET_KEYS");
 
-  *keys_num = (*keys)[0].nkeys;
+  *keys_num = MIN((uint) num, (*keys)[0].nkeys);
   return 0;
 }
 
@@ -417,7 +419,7 @@ sk_check_ao_keys(sock *s, const struct ao_key **keys, int num, const char *name)
   struct tcp_ao_getsockopt_ext *sk_keys;
   int sk_keys_num;
 
-  if (sk_get_ao_keys(s, &sk_keys, &sk_keys_num) < 0)
+  if (sk_get_ao_keys(s, &sk_keys, &sk_keys_num, false) < 0)
   {
     sk_log_error(s, name);
     return -1;
@@ -457,7 +459,7 @@ sk_check_ao_keys(sock *s, const struct ao_key **keys, int num, const char *name)
 }
 
 void
-sk_dump_ao_info(sock *s, struct dump_request *dreq)
+sk_dump_ao_info(sock *s, int fd, struct dump_request *dreq)
 {
   struct ao_info info;
   if (sk_get_ao_info(s, &info) < 0)
@@ -467,22 +469,23 @@ sk_dump_ao_info(sock *s, struct dump_request *dreq)
   }
 
   RDUMP("TCP-AO on socket fd %i: current key %i, rnext key %i, good packets %lu, bad packets %lu\n",
-	s->fd, info.current_key, info.rnext_key, info.pkt_good, info.pkt_bad);
+	fd, info.current_key, info.rnext_key, info.pkt_good, info.pkt_bad);
 }
 
 void
-sk_dump_ao_keys(sock *s, struct dump_request *dreq)
+sk_dump_ao_keys(sock *s, int fd, struct dump_request *dreq)
 {
   struct tcp_ao_getsockopt_ext *keys;
   int keys_num;
 
-  if (sk_get_ao_keys(s, &keys, &keys_num) < 0)
+  if (sk_get_ao_keys(s, &keys, &keys_num, true) < 0)
   {
     RDUMP("Socket error: %s%#m\n", s->err);
+    free(keys);
     return;
   }
 
-  RDUMP("TCP-AO on socket fd %i has %i keys\n", s->fd, keys_num);
+  RDUMP("TCP-AO on socket fd %i has %i keys\n", fd, keys_num);
   for (int i = 0; i < keys_num; i++)
   {
     const struct tcp_ao_getsockopt_ext *key = &keys[i];
@@ -500,6 +503,7 @@ sk_dump_ao_keys(sock *s, struct dump_request *dreq)
 	key->sndid, key->rcvid, &net, key->is_current ? "current, " : "",
 	key->is_rnext ? "rnext, " : "", key->alg_name, secret);
   }
+  free(keys);
 }
 
 

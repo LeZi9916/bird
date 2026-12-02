@@ -107,29 +107,52 @@ extern volatile sig_atomic_t async_shutdown_flag;
 
 void io_init(void);
 void io_loop(void);
+extern bool io_loop_running;
 void io_log_dump(struct dump_request *);
 int sk_open_unix(struct birdsock *s, const char *name);
 struct rfile *rf_open(struct pool *, const char *name, const char *mode);
 struct rfile *rf_fdopen(pool *p, int fd, const char *mode);
 void *rf_file(struct rfile *f);
+void *rf_take_file(struct rfile *f);
 int rf_fileno(struct rfile *f);
 void test_old_bird(const char *path);
 
 struct io_request;
+enum io_queue {
+  IO_QUEUE_DNS,
+  IO_QUEUE_KERNEL,
+  IO_QUEUE_KERNEL_WRITE,
+  IO_QUEUE_CONFIG,
+  IO_QUEUE_OUTPUT,
+  IO_QUEUE_DUMP,
+  IO_QUEUE_MRT,
+  IO_QUEUE_SSH,
+  IO_QUEUE_BFD,
+  IO_QUEUE_COUNT,
+};
+
 struct io_job {
   node n;
+  u64 id, generation;
+  btime deadline;
   struct io_request *request;
+  enum io_queue queue;
+  bool pending;
+  bool dispose_in_worker;
   void (*run)(struct io_job *);
   void (*done)(struct io_job *, void *);
   void (*free)(struct io_job *);
 };
 
-struct io_request *io_submit_job(pool *p, struct io_job *job, void *data);
+struct io_request *io_submit_job(pool *p, enum io_queue queue, struct io_job *job, void *data);
+bool io_replace_pending(struct io_request *request, struct io_job *job,
+			void (*merge)(struct io_job *, struct io_job *));
+void io_dispose_job(enum io_queue queue, struct io_job *job);
+bool io_job_cancelled(struct io_job *job);
 struct io_request *resolve_hostname(pool *p, const char *host, int type,
 				    void (*hook)(void *, ip_addr, const char *), void *data);
 
-struct dump_request *dump_to_file_init(off_t offset);
-void dump_to_file_run(struct dump_request *dr, const char *file, const char *what, void (*dump)(struct dump_request *));
+void dump_to_file(const char *file, const char *what, void (*dump)(struct dump_request *));
 
 void cmd_dump_file(struct cli *cli, const char *file, const char *what, void (*dump)(struct dump_request *));
 
@@ -140,6 +163,9 @@ void krt_io_init(void);
 /* log.c */
 
 void main_thread_init(void);
+void log_writer_start(void);
+bool log_writer_pending(void);
+u64 log_writer_dropped(void);
 void log_init_debug(char *);		/* Initialize debug dump to given file (NULL=stderr, ""=off) */
 void log_switch(int initial, list *l, const char *);
 
@@ -158,6 +184,7 @@ struct log_config {
   ip_addr ip;				/* UDP log dst IP address */
   uint port;				/* UDP log dst port */
   struct io_request *resolve_req;
+  struct log_sink *sink;
 };
 
 #endif

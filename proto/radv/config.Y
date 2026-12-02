@@ -19,11 +19,11 @@ CF_DEFINES
 #define RADV_RDNSS (&this_radv_rdnss)
 #define RADV_DNSSL (&this_radv_dnssl)
 
-static struct radv_prefix_config *this_radv_prefix;
-static struct radv_rdnss_config this_radv_rdnss;
-static struct radv_dnssl_config this_radv_dnssl;
-static list radv_dns_list;	/* Used by radv_rdnss and radv_dnssl */
-static u8 radv_mult_val;	/* Used by radv_mult for second return value */
+CF_LOCAL(struct radv_prefix_config *, this_radv_prefix)
+CF_LOCAL(struct radv_rdnss_config, this_radv_rdnss)
+CF_LOCAL(struct radv_dnssl_config, this_radv_dnssl)
+CF_LOCAL(list, radv_dns_list)	/* Used by radv_rdnss and radv_dnssl */
+CF_LOCAL(u8, radv_mult_val)	/* Used by radv_mult for second return value */
 
 static inline void
 radv_add_to_custom_list(list *l, int type, const struct adata *payload)

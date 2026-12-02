@@ -34,6 +34,7 @@ static inline struct ifa * kif_get_primary_ip(struct iface *i UNUSED) { return N
 
 #define KRT_ALLOW_MERGE_PATHS	1
 #define KRT_NEXTHOP_OBJECTS	1
+#define KRT_ASYNC_SHUTDOWN	1
 
 #define EA_KRT_PREFSRC		EA_CODE(PROTOCOL_KERNEL, 0x10)
 #define EA_KRT_REALM		EA_CODE(PROTOCOL_KERNEL, 0x11)
@@ -80,6 +81,11 @@ struct krt_params {
 struct krt_state {
   struct krt_proto *hash_next;
   struct krt_nh_state *nh;
+  struct nl_route_scan *scan;
+  list cleanup_routes;
+  u64 route_generation;
+  timer *cleanup_timer;
+  bool closing, cleanup, wrote_routes;
 };
 
 
@@ -87,6 +93,8 @@ static inline void krt_sys_init(struct krt_proto *p UNUSED) { }
 static inline void krt_sys_preconfig(struct config *c UNUSED) { }
 void krt_nh_show(struct proto *P);
 int krt_nh_needs_sync(struct krt_proto *p, struct rte *old, struct rte *new);
+void krt_sys_begin_shutdown(struct krt_proto *, bool);
+int krt_nh_check_config(const struct krt_config *);
 
 
 #endif

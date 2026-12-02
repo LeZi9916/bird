@@ -286,6 +286,8 @@ cli_event(void *data)
 
   if (c->tx_pos)
     ;
+  else if (c->waiting)
+    return;
   else if (c->cont)
     c->cont(c);
   else

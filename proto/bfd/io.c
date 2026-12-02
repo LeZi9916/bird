@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <sys/time.h>
 
@@ -23,17 +24,20 @@
 #include "lib/event.h"
 #include "lib/timer.h"
 #include "lib/socket.h"
+#include "sysdep/unix/unix.h"
 
 
 struct birdloop
 {
   pool *pool;
   pthread_t thread;
-  pthread_mutex_t mutex;
+  void (*init)(void *);
+  bool (*work)(void *);
+  void (*cleanup)(void *);
+  void *work_data;
 
-  u8 stop_called;
+  atomic_bool stop_called;
   u8 poll_active;
-  u8 wakeup_masked;
   int wakeup_fds[2];
 
   struct timeloop time;
@@ -149,15 +153,6 @@ wakeup_do_kick(struct birdloop *loop)
   pipe_kick(loop->wakeup_fds[1]);
 }
 
-static inline void
-wakeup_kick(struct birdloop *loop)
-{
-  if (!loop->wakeup_masked)
-    wakeup_do_kick(loop);
-  else
-    loop->wakeup_masked = 2;
-}
-
 /* For notifications from outside */
 void
 wakeup_kick_current(void)
@@ -165,7 +160,7 @@ wakeup_kick_current(void)
   struct birdloop *loop = birdloop_current();
 
   if (loop && loop->poll_active)
-    wakeup_kick(loop);
+    wakeup_do_kick(loop);
 }
 
 
@@ -198,7 +193,7 @@ ev2_schedule(event *e)
   struct birdloop *loop = birdloop_current();
 
   if (loop->poll_active && EMPTY_LIST(loop->event_list))
-    wakeup_kick(loop);
+    wakeup_do_kick(loop);
 
   if (e->n.next)
     rem_node(&e->n);
@@ -232,7 +227,7 @@ sockets_add(struct birdloop *loop, sock *s)
   loop->poll_changed = 1;
 
   if (loop->poll_active)
-    wakeup_kick(loop);
+    wakeup_do_kick(loop);
 }
 
 void
@@ -268,7 +263,7 @@ sk_stop(sock *s)
   if (loop->poll_active)
   {
     loop->close_scheduled = 1;
-    wakeup_kick(loop);
+    wakeup_do_kick(loop);
   }
   else
     close(s->fd);
@@ -363,7 +358,8 @@ sockets_fire(struct birdloop *loop)
   int i;
   for (i = 0; i < poll_num; pfd++, psk++, i++)
   {
-    int e = 1;
+    if (atomic_load_explicit(&loop->stop_called, memory_order_relaxed))
+      return;
 
     if (! pfd->revents)
       continue;
@@ -372,13 +368,14 @@ sockets_fire(struct birdloop *loop)
       die("poll: invalid fd %d", pfd->fd);
 
     if (pfd->revents & POLLIN)
-      while (e && *psk && (*psk)->rx_hook)
-	e = sk_read(*psk, 0);
+      /* Return to timers and commands even if the receive queue stays ready. */
+      for (uint received = 0; received < 32 && *psk && (*psk)->rx_hook; received++)
+	if (!sk_read(*psk, 0))
+	  break;
 
-    e = 1;
     if (pfd->revents & POLLOUT)
-      while (e && *psk)
-	e = sk_write(*psk);
+      while (*psk && sk_write(*psk))
+	;
   }
 }
 
@@ -400,7 +397,7 @@ birdloop_new(void)
   pool *p = rp_new(NULL, "Birdloop root");
   struct birdloop *loop = mb_allocz(p, sizeof(struct birdloop));
   loop->pool = p;
-  pthread_mutex_init(&loop->mutex, NULL);
+  atomic_init(&loop->stop_called, false);
 
   wakeup_init(loop);
 
@@ -422,55 +419,79 @@ birdloop_start(struct birdloop *loop)
 void
 birdloop_stop(struct birdloop *loop)
 {
-  pthread_mutex_lock(&loop->mutex);
-  loop->stop_called = 1;
+  atomic_store(&loop->stop_called, true);
   wakeup_do_kick(loop);
-  pthread_mutex_unlock(&loop->mutex);
+}
 
-  int rv = pthread_join(loop->thread, NULL);
-  if (rv)
-    die("pthread_join(): %M", rv);
+void
+birdloop_set_work(struct birdloop *loop, void (*init)(void *), bool (*work)(void *),
+		  void (*cleanup)(void *), void *data)
+{
+  loop->init = init;
+  loop->work = work;
+  loop->cleanup = cleanup;
+  loop->work_data = data;
+}
+
+void
+birdloop_wake(struct birdloop *loop)
+{
+  wakeup_do_kick(loop);
+}
+
+struct birdloop_join_job {
+  struct io_job job;
+  pthread_t thread;
+  void (*hook)(void *);
+  int error;
+};
+
+static void
+birdloop_join_run(struct io_job *io)
+{
+  struct birdloop_join_job *job = (void *) io;
+  job->error = pthread_join(job->thread, NULL);
+}
+
+static void
+birdloop_join_done(struct io_job *io, void *data)
+{
+  struct birdloop_join_job *job = (void *) io;
+  if (job->error)
+    die("pthread_join(): %M", job->error);
+
+  job->hook(data);
+}
+
+static void
+birdloop_join_free(struct io_job *io)
+{
+  xfree(io);
+}
+
+bool
+birdloop_join(struct birdloop *loop, pool *p, void (*hook)(void *), void *data)
+{
+  struct birdloop_join_job *job = xmalloc(sizeof(*job));
+  *job = (struct birdloop_join_job) {
+    .job = { .run = birdloop_join_run, .done = birdloop_join_done, .free = birdloop_join_free },
+    .thread = loop->thread,
+    .hook = hook,
+  };
+
+  if (io_submit_job(p, IO_QUEUE_BFD, &job->job, data))
+    return true;
+
+  xfree(job);
+  return false;
 }
 
 void
 birdloop_free(struct birdloop *loop)
 {
+  close(loop->wakeup_fds[0]);
+  close(loop->wakeup_fds[1]);
   rfree(loop->pool);
-}
-
-
-void
-birdloop_enter(struct birdloop *loop)
-{
-  /* TODO: these functions could save and restore old context */
-  pthread_mutex_lock(&loop->mutex);
-  birdloop_set_current(loop);
-}
-
-void
-birdloop_leave(struct birdloop *loop)
-{
-  /* TODO: these functions could save and restore old context */
-  birdloop_set_current(NULL);
-  pthread_mutex_unlock(&loop->mutex);
-}
-
-void
-birdloop_mask_wakeups(struct birdloop *loop)
-{
-  pthread_mutex_lock(&loop->mutex);
-  loop->wakeup_masked = 1;
-  pthread_mutex_unlock(&loop->mutex);
-}
-
-void
-birdloop_unmask_wakeups(struct birdloop *loop)
-{
-  pthread_mutex_lock(&loop->mutex);
-  if (loop->wakeup_masked == 2)
-    wakeup_do_kick(loop);
-  loop->wakeup_masked = 0;
-  pthread_mutex_unlock(&loop->mutex);
 }
 
 static void *
@@ -486,14 +507,17 @@ birdloop_main(void *arg)
 
   tmp_init(loop->pool);
 
-  pthread_mutex_lock(&loop->mutex);
-  while (1)
+  if (loop->init && !atomic_load(&loop->stop_called))
+    loop->init(loop->work_data);
+
+  while (!atomic_load(&loop->stop_called))
   {
+    bool more = loop->work && loop->work(loop->work_data);
     events_fire(loop);
     timers_fire(&loop->time);
 
     times_update(&loop->time);
-    if (events_waiting(loop))
+    if (more || events_waiting(loop))
       timeout = 0;
     else if (t = timers_first(&loop->time))
       timeout = (tm_remains(t) TO_MS) + 1;
@@ -504,7 +528,6 @@ birdloop_main(void *arg)
       sockets_prepare(loop);
 
     loop->poll_active = 1;
-    pthread_mutex_unlock(&loop->mutex);
 
   try:
     rv = poll(loop->poll_fd.data, loop->poll_fd.used, timeout);
@@ -515,13 +538,12 @@ birdloop_main(void *arg)
       die("poll: %m");
     }
 
-    pthread_mutex_lock(&loop->mutex);
     loop->poll_active = 0;
 
     if (loop->close_scheduled)
       sockets_close_fds(loop);
 
-    if (loop->stop_called)
+    if (atomic_load(&loop->stop_called))
       break;
 
     if (rv)
@@ -530,8 +552,8 @@ birdloop_main(void *arg)
     timers_fire(&loop->time);
   }
 
-  loop->stop_called = 0;
-  pthread_mutex_unlock(&loop->mutex);
+  if (loop->cleanup)
+    loop->cleanup(loop->work_data);
 
   return NULL;
 }

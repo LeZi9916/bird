@@ -15,6 +15,11 @@
 #include "lib/string.h"
 #include "lib/resource.h"
 #include "filter/filter.h"
+#include "sysdep/unix/unix.h"
+#include "sysdep/unix/krt.h"
+#ifdef CONFIG_MRT
+#include "proto/mrt/mrt.h"
+#endif
 
 extern int shutting_down;
 extern int configuring;
@@ -37,8 +42,21 @@ cmd_show_status(void)
 
   graceful_restart_show_status();
 
+  u64 dropped = log_writer_dropped();
+  if (dropped)
+    cli_msg(-1011, "Log records dropped: %lu", dropped);
+
+#ifdef CONFIG_MRT
+  dropped = mrt_output_dropped();
+  if (dropped)
+    cli_msg(-1011, "MRT records dropped: %lu", dropped);
+#endif
+
   if (shutting_down)
+  {
+    krt_show_shutdown();
     cli_msg(13, "Shutdown in progress");
+  }
   else if (configuring)
     cli_msg(13, "Reconfiguration in progress");
   else
@@ -111,7 +129,8 @@ print_size(char *dsc, struct resmem vals)
 extern pool *rt_table_pool;
 extern pool *rta_pool;
 extern uint *pages_kept;
-extern uint pages_kept_cold, pages_kept_cold_index, pages_total;
+extern uint pages_kept_cold, pages_kept_cold_index;
+extern _Atomic uint pages_total;
 
 void
 cmd_show_memory(void)

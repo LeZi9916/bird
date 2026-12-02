@@ -275,13 +275,13 @@ sk_check_ao_keys(sock *s UNUSED, const struct ao_key **keys UNUSED, int num UNUS
 }
 
 void
-sk_dump_ao_info(sock *s UNUSED, struct dump_request *dreq UNUSED)
+sk_dump_ao_info(sock *s UNUSED, int fd UNUSED, struct dump_request *dreq UNUSED)
 {
   RDUMP("TCP-AO not supported\n");
 }
 
 void
-sk_dump_ao_keys(sock *s UNUSED, struct dump_request *dreq UNUSED)
+sk_dump_ao_keys(sock *s UNUSED, int fd UNUSED, struct dump_request *dreq UNUSED)
 {
   RDUMP("TCP-AO not supported\n");
 }

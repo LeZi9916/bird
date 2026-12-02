@@ -37,6 +37,7 @@ typedef struct cli {
   event *event;
   void (*cont)(struct cli *c);
   void (*cleanup)(struct cli *c);
+  bool waiting;				/* Asynchronous command has no output yet */
   void *rover;				/* Private to continuation routine */
   int last_reply;
   int restricted;			/* CLI is restricted to read-only commands */

@@ -7,8 +7,11 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <limits.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <errno.h>
@@ -24,6 +27,7 @@
 #include "sysdep/unix/krt.h"
 #include "lib/socket.h"
 #include "lib/string.h"
+#include "lib/timer.h"
 #include "lib/hash.h"
 #include "conf/conf.h"
 
@@ -58,6 +62,10 @@ struct nl_sock
   byte *rx_buffer;			/* Receive buffer */
   struct nlmsghdr *last_hdr;		/* Recently received packet */
   uint last_size;
+  btime deadline, round_end;
+  int error;
+  bool dump;
+  bool kernel_error;
 };
 
 #define NL_RX_SIZE 32768
@@ -68,25 +76,16 @@ struct nl_sock
 #define NL_OP_APPEND	(NLM_F_CREATE|NLM_F_APPEND)
 
 static linpool *nl_linpool;
+static u64 nl_iface_generation, nl_route_generation;
 
-static struct nl_sock nl_scan = {.fd = -1};	/* Netlink socket for synchronous scan */
-static struct nl_sock nl_req  = {.fd = -1};	/* Netlink socket for requests */
-
-static const char * nl_get_ext_msg(struct rtattr *a, int length);
+static struct nl_sock nl_scan = {.fd = -1, .dump = true}; /* Interface and bridge scans */
+static bool nl_strict_scans;
 
 static void
 nl_set_cap_ack(struct nl_sock *nl UNUSED, int val UNUSED)
 {
 #ifdef SOL_NETLINK
   setsockopt(nl->fd, SOL_NETLINK, NETLINK_CAP_ACK, &val, sizeof(val));
-#endif
-}
-
-static void
-nl_set_ext_ack(struct nl_sock *nl UNUSED, int val UNUSED)
-{
-#ifdef SOL_NETLINK
-  setsockopt(nl->fd, SOL_NETLINK, NETLINK_EXT_ACK, &val, sizeof(val));
 #endif
 }
 
@@ -104,7 +103,6 @@ nl_open_sock(struct nl_sock *nl)
       nl->last_size = 0;
 
       nl_set_cap_ack(nl, 1);
-      nl_set_ext_ack(nl, 1);
     }
 }
 
@@ -142,17 +140,35 @@ nl_cfg_rx_buffer_size(struct config *cfg)
 static void
 nl_open(void)
 {
-  if ((nl_scan.fd >= 0) && (nl_req.fd >= 0))
+  if (nl_scan.fd >= 0)
     return;
 
   nl_open_sock(&nl_scan);
-  nl_open_sock(&nl_req);
-
-  nl_set_strict_chk(&nl_req, 1);
-  if (nl_set_strict_chk(&nl_scan, 1) < 0)
+  nl_strict_scans = nl_set_strict_chk(&nl_scan, 1) >= 0;
+  if (!nl_strict_scans)
   {
     log(L_WARN "KRT: Netlink strict checking failed, will scan all tables at once");
     krt_use_shared_scan();
+  }
+}
+
+int
+nl_wait(int fd, short events, btime deadline)
+{
+  struct pollfd pfd = { .fd = fd, .events = events };
+  for (;;)
+  {
+    btime left = deadline - current_time_now();
+    if (left <= 0)
+      return ETIMEDOUT;
+
+    int rv = poll(&pfd, 1, (left + 999) TO_MS);
+    if (rv > 0)
+      return 0;
+    if (rv == 0)
+      return ETIMEDOUT;
+    if (errno != EINTR)
+      return errno;
   }
 }
 
@@ -166,13 +182,41 @@ nl_send(struct nl_sock *nl, struct nlmsghdr *nh)
   nh->nlmsg_pid = 0;
   nh->nlmsg_seq = ++(nl->seq);
   nh->nlmsg_len = NLMSG_ALIGN(nh->nlmsg_len);
-  if (sendto(nl->fd, nh, nh->nlmsg_len, 0, (struct sockaddr *)&sa, sizeof(sa)) < 0)
-    die("rtnetlink sendto: %m");
+  nl->deadline = current_time_now() + (nl->dump ? 30 S : 3 S);
+  if (nl->round_end)
+    nl->deadline = MIN(nl->deadline, nl->round_end);
+  btime deadline = MIN(nl->deadline, current_time_now() + 3 S);
+  nl->error = 0;
+  nl->kernel_error = false;
   nl->last_hdr = NULL;
+
+  for (;;)
+  {
+    if (current_time_now() >= deadline)
+    {
+      nl->error = ETIMEDOUT;
+      return;
+    }
+
+    ssize_t sent = sendto(nl->fd, nh, nh->nlmsg_len, MSG_DONTWAIT, (struct sockaddr *) &sa, sizeof(sa));
+    if (sent == nh->nlmsg_len)
+      return;
+    if (sent >= 0)
+    {
+      nl->error = EIO;
+      return;
+    }
+    if (errno == EINTR)
+      continue;
+
+    nl->error = (errno == EAGAIN || errno == EWOULDBLOCK) ? nl_wait(nl->fd, POLLOUT, deadline) : errno;
+    if (nl->error)
+      return;
+  }
 }
 
 static void
-nl_request_dump_link(int af, u32 ext_mask)
+nl_request_dump_link(struct nl_sock *nl, int af, u32 ext_mask)
 {
   struct {
     struct nlmsghdr nh;
@@ -183,7 +227,6 @@ nl_request_dump_link(int af, u32 ext_mask)
     .nh.nlmsg_type = RTM_GETLINK,
     .nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg)),
     .nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
-    .nh.nlmsg_seq = ++(nl_scan.seq),
     .ifi.ifi_family = af,
   };
 
@@ -195,12 +238,11 @@ nl_request_dump_link(int af, u32 ext_mask)
     req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + req.rta.rta_len;
   }
 
-  send(nl_scan.fd, &req, sizeof(req), 0);
-  nl_scan.last_hdr = NULL;
+  nl_send(nl, &req.nh);
 }
 
 static void
-nl_request_dump_addr(int af)
+nl_request_dump_addr(struct nl_sock *nl, int af)
 {
   struct {
     struct nlmsghdr nh;
@@ -209,16 +251,14 @@ nl_request_dump_addr(int af)
     .nh.nlmsg_type = RTM_GETADDR,
     .nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifaddrmsg)),
     .nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
-    .nh.nlmsg_seq = ++(nl_scan.seq),
     .ifa.ifa_family = af,
   };
 
-  send(nl_scan.fd, &req, sizeof(req), 0);
-  nl_scan.last_hdr = NULL;
+  nl_send(nl, &req.nh);
 }
 
 static void
-nl_request_dump_route(int af, int table_id)
+nl_request_dump_route(struct nl_sock *nl, int af, int table_id)
 {
   struct {
     struct nlmsghdr nh;
@@ -229,7 +269,6 @@ nl_request_dump_route(int af, int table_id)
     .nh.nlmsg_type = RTM_GETROUTE,
     .nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)),
     .nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
-    .nh.nlmsg_seq = ++(nl_scan.seq),
     .rtm.rtm_family = af,
   };
 
@@ -243,12 +282,11 @@ nl_request_dump_route(int af, int table_id)
     req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + req.rta.rta_len;
   }
 
-  send(nl_scan.fd, &req, req.nh.nlmsg_len, 0);
-  nl_scan.last_hdr = NULL;
+  nl_send(nl, &req.nh);
 }
 
 static void
-nl_request_dump_neigh(int af, int bridge_id)
+nl_request_dump_neigh(struct nl_sock *nl, int af, int bridge_id)
 {
   struct {
     struct nlmsghdr nh;
@@ -259,7 +297,6 @@ nl_request_dump_neigh(int af, int bridge_id)
     .nh.nlmsg_type = RTM_GETNEIGH,
     .nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg)),
     .nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP,
-    .nh.nlmsg_seq = ++(nl_scan.seq),
     .ndm.ndm_family = af,
   };
 
@@ -271,16 +308,22 @@ nl_request_dump_neigh(int af, int bridge_id)
     req.nh.nlmsg_len = NLMSG_ALIGN(req.nh.nlmsg_len) + req.rta.rta_len;
   }
 
-  send(nl_scan.fd, &req, req.nh.nlmsg_len, 0);
-  nl_scan.last_hdr = NULL;
+  nl_send(nl, &req.nh);
 }
 
 
 static struct nlmsghdr *
 nl_get_reply(struct nl_sock *nl)
 {
-  for(;;)
+  btime deadline = MIN(nl->deadline, current_time_now() + 3 S);
+  while (!nl->error)
     {
+      if (current_time_now() >= deadline)
+	{
+	  nl->error = ETIMEDOUT;
+	  break;
+	}
+
       if (!nl->last_hdr)
 	{
 	  struct iovec iov = { nl->rx_buffer, NL_RX_SIZE };
@@ -291,9 +334,23 @@ nl_get_reply(struct nl_sock *nl)
 	    .msg_iov = &iov,
 	    .msg_iovlen = 1,
 	  };
-	  int x = recvmsg(nl->fd, &m, 0);
+	  int x = recvmsg(nl->fd, &m, MSG_DONTWAIT);
+	  if (current_time_now() >= deadline)
+	    {
+	      nl->error = ETIMEDOUT;
+	      break;
+	    }
 	  if (x < 0)
-	    die("nl_get_reply: %m");
+	    {
+	      if (errno != EINTR)
+		nl->error = (errno == EAGAIN || errno == EWOULDBLOCK) ? nl_wait(nl->fd, POLLIN, deadline) : errno;
+	      continue;
+	    }
+	  if (!x || (m.msg_flags & MSG_TRUNC) || (m.msg_namelen < sizeof(sa)))
+	    {
+	      nl->error = EBADMSG;
+	      break;
+	    }
 	  if (sa.nl_pid)		/* It isn't from the kernel */
 	    {
 	      DBG("Non-kernel packet\n");
@@ -301,107 +358,67 @@ nl_get_reply(struct nl_sock *nl)
 	    }
 	  nl->last_size = x;
 	  nl->last_hdr = (void *) nl->rx_buffer;
-	  if (m.msg_flags & MSG_TRUNC)
-	    bug("nl_get_reply: got truncated reply which should be impossible");
 	}
       if (NLMSG_OK(nl->last_hdr, nl->last_size))
 	{
 	  struct nlmsghdr *h = nl->last_hdr;
 	  nl->last_hdr = NLMSG_NEXT(h, nl->last_size);
 	  if (h->nlmsg_seq != nl->seq)
-	    {
-	      log(L_WARN "nl_get_reply: Ignoring out of sequence netlink packet (%x != %x)",
-		  h->nlmsg_seq, nl->seq);
-	      continue;
-	    }
+	    continue;
 	  return h;
 	}
       if (nl->last_size)
-	log(L_WARN "nl_get_reply: Found packet remnant of size %d", nl->last_size);
+	nl->error = EBADMSG;
       nl->last_hdr = NULL;
     }
+
+  return NULL;
 }
 
 static struct tbf rl_netlink_err = TBF_DEFAULT_LOG_LIMITS;
 
-#ifndef NLMSG_RTA
-#define NLMSG_RTA(nlh, len) (struct rtattr *)(((char *) nlh) + NLMSG_SPACE(len))
-#endif
-
-static int
-nl_error(struct nlmsghdr *h, int ignore_esrch)
+static struct nlmsghdr *
+nl_get_dump(struct nl_sock *nl)
 {
-  /*
-   * NLMSG_ERROR structure:
-   *
-   * struct nlmsghdr
-   * struct nlmsgerr (contains header of request)
-   * optional payload of request
-   * optional extended ACK
-   */
+  struct nlmsghdr *h = nl_get_reply(nl);
 
-  int err = ENOBUFS;
-  uint body = sizeof(struct nlmsgerr);
-  const char *msg = NULL;
-
-  if (h->nlmsg_len < NLMSG_LENGTH(body))
-    goto err;
-
-  struct nlmsgerr *e = NLMSG_DATA(h);
-  err = netlink_error_to_os(e->error);
-
-  /* No error */
-  if (!err || (ignore_esrch && (err == ESRCH)))
-    return err;
-
-  if (!(h->nlmsg_flags & NLM_F_CAPPED))
+  if (!h)
+    return NULL;
+  if (h->nlmsg_flags & NLM_F_DUMP_INTR)
   {
-    body = NLMSG_ALIGN(body) + (e->msg.nlmsg_len - NLMSG_HDRLEN);
-
-    if (h->nlmsg_len < NLMSG_LENGTH(body))
-      goto err;
+    nl->error = EINTR;
+    return NULL;
   }
-
-  if (h->nlmsg_flags & NLM_F_ACK_TLVS)
-    msg = nl_get_ext_msg(NLMSG_RTA(h, body), NLMSG_PAYLOAD(h, body));
-
-  log_rl(&rl_netlink_err, L_WARN "Netlink: %s", msg ?: strerror(err));
-  return err;
-
-err:
-  log(L_WARN "Netlink: Truncated error message received");
-  return err;
+  if (h->nlmsg_type == NLMSG_DONE)
+  {
+    uint len = NLMSG_PAYLOAD(h, 0);
+    int status = 0;
+    if (len >= sizeof(status))
+      memcpy(&status, NLMSG_DATA(h), sizeof(status));
+    else if (len)
+      status = -EBADMSG;
+    nl->kernel_error = status < 0;
+    nl->error = status < 0 ? -status : (status ? EBADMSG : 0);
+    return NULL;
+  }
+  if (h->nlmsg_type == NLMSG_ERROR || h->nlmsg_type == NLMSG_OVERRUN)
+  {
+    int status = (h->nlmsg_type == NLMSG_ERROR && NLMSG_PAYLOAD(h, 0) >= sizeof(struct nlmsgerr)) ?
+      ((struct nlmsgerr *) NLMSG_DATA(h))->error : 0;
+    nl->kernel_error = status < 0;
+    nl->error = status < 0 ? -status : EBADMSG;
+    return NULL;
+  }
+  return h;
 }
 
 static struct nlmsghdr *
 nl_get_scan(void)
 {
-  struct nlmsghdr *h = nl_get_reply(&nl_scan);
-
-  if (h->nlmsg_type == NLMSG_DONE)
-    return NULL;
-  if (h->nlmsg_type == NLMSG_ERROR)
-    {
-      nl_error(h, 0);
-      return NULL;
-    }
+  struct nlmsghdr *h = nl_get_dump(&nl_scan);
+  if (nl_scan.error)
+    log(L_WARN "KRT: Incomplete netlink scan: %M", nl_scan.error);
   return h;
-}
-
-static int
-nl_exchange(struct nlmsghdr *pkt, int ignore_esrch)
-{
-  struct nlmsghdr *h;
-
-  nl_send(&nl_req, pkt);
-  for(;;)
-    {
-      h = nl_get_reply(&nl_req);
-      if (h->nlmsg_type == NLMSG_ERROR)
-	break;
-      log(L_WARN "nl_exchange: Unexpected reply received");
-    }
-  return nl_error(h, ignore_esrch) ? -1 : 0;
 }
 
 /*
@@ -426,13 +443,6 @@ struct nl_want_attrs {
   u8 defined:1;
   u8 checksize:1;
   u8 size;
-};
-
-
-#define BIRD_NLMSGERR_MAX  (NLMSGERR_ATTR_MSG+1)
-
-static struct nl_want_attrs nlmsgerr_attr_want[BIRD_NLMSGERR_MAX] = {
-  [NLMSGERR_ATTR_MSG] = { 1, 0, 0 },
 };
 
 
@@ -684,21 +694,6 @@ static inline int rta_get_mpls(struct rtattr *a, u32 *stack)
   return labels;
 }
 #endif
-
-static const char *
-nl_get_ext_msg(struct rtattr *a, int length)
-{
-  struct rtattr *attrs[BIRD_NLMSGERR_MAX];
-
-  nl_attr_len = length;
-  if (!nl_parse_attrs(a, nlmsgerr_attr_want, attrs, sizeof(attrs)))
-    return NULL;
-
-  if (!attrs[NLMSGERR_ATTR_MSG])
-    return NULL;
-
-  return rta_get_str(attrs[NLMSGERR_ATTR_MSG]);
-}
 
 struct rtattr *
 nl_add_attr(struct nlmsghdr *h, uint bufsize, uint code, const void *data, uint dlen)
@@ -1435,20 +1430,9 @@ nl_parse_addr(struct nlmsghdr *h, int scan)
     }
 }
 
-void
-kif_do_scan(struct kif_proto *p UNUSED)
+static void
+nl_resolve_masters(void)
 {
-  struct nlmsghdr *h;
-
-  if_start_update();
-
-  nl_request_dump_link(AF_UNSPEC, RTEXT_FILTER_SKIP_STATS);
-  while (h = nl_get_scan())
-    if (h->nlmsg_type == RTM_NEWLINK || h->nlmsg_type == RTM_DELLINK)
-      nl_parse_link(h, 1);
-    else
-      log(L_DEBUG "nl_scan_ifaces: Unknown packet received (type=%d)", h->nlmsg_type);
-
   /* Re-resolve master interface for slaves */
   struct iface *i;
   WALK_LIST(i, iface_list)
@@ -1470,22 +1454,235 @@ kif_do_scan(struct kif_proto *p UNUSED)
 	if_update(&f);
       }
     }
+}
 
-  nl_request_dump_addr(AF_INET);
+static void
+kif_scan_initial(void)
+{
+  struct nlmsghdr *h;
+  struct iface *i;
+
+  if_start_update();
+
+  nl_request_dump_link(&nl_scan, AF_UNSPEC, RTEXT_FILTER_SKIP_STATS);
+  while (h = nl_get_scan())
+    if (h->nlmsg_type == RTM_NEWLINK || h->nlmsg_type == RTM_DELLINK)
+      nl_parse_link(h, 1);
+    else
+      log(L_DEBUG "nl_scan_ifaces: Unknown packet received (type=%d)", h->nlmsg_type);
+  if (nl_scan.error)
+    goto incomplete;
+
+  nl_resolve_masters();
+
+  nl_request_dump_addr(&nl_scan, AF_INET);
   while (h = nl_get_scan())
     if (h->nlmsg_type == RTM_NEWADDR || h->nlmsg_type == RTM_DELADDR)
       nl_parse_addr(h, 1);
     else
       log(L_DEBUG "nl_scan_ifaces: Unknown packet received (type=%d)", h->nlmsg_type);
+  if (nl_scan.error)
+    goto incomplete;
 
-  nl_request_dump_addr(AF_INET6);
+  nl_request_dump_addr(&nl_scan, AF_INET6);
   while (h = nl_get_scan())
     if (h->nlmsg_type == RTM_NEWADDR || h->nlmsg_type == RTM_DELADDR)
       nl_parse_addr(h, 1);
     else
       log(L_DEBUG "nl_scan_ifaces: Unknown packet received (type=%d)", h->nlmsg_type);
+  if (nl_scan.error)
+    goto incomplete;
 
   if_end_update();
+  return;
+
+incomplete:
+  WALK_LIST(i, iface_list)
+    if_end_partial_update(i);
+  kif_request_scan();
+}
+
+struct nl_snapshot_job {
+  struct io_job job;
+  byte *data;
+  uint len, addr_pos;
+  int error;
+};
+
+static struct {
+  struct io_request *request;
+  event *apply;
+  byte *data;
+  uint pos, len, addr_pos;
+  u64 generation;
+} nl_iface_scan;
+
+static bool
+nl_collect_snapshot(struct nl_sock *nl, struct nl_snapshot_job *job, uint *size)
+{
+  struct nlmsghdr *h;
+  while ((h = nl_get_dump(nl)))
+  {
+    uint len = NLMSG_ALIGN(h->nlmsg_len);
+    if (len > UINT_MAX - job->len)
+    {
+      nl->error = EOVERFLOW;
+      return false;
+    }
+
+    if (job->len + len > *size)
+    {
+      uint grow = *size && *size <= UINT_MAX / 2 ? *size * 2 : NL_RX_SIZE;
+      grow = MAX(grow, job->len + len);
+      byte *data = realloc(job->data, grow);
+      if (!data)
+      {
+        nl->error = ENOMEM;
+        return false;
+      }
+      *size = grow;
+      job->data = data;
+    }
+
+    memcpy(job->data + job->len, h, h->nlmsg_len);
+    job->len += len;
+  }
+  return !nl->error;
+}
+
+static void
+nl_iface_run(struct io_job *io)
+{
+  struct nl_snapshot_job *job = (void *) io;
+  struct nl_sock nl = { .fd = -1, .dump = true, .round_end = io->deadline };
+  nl.fd = socket(PF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (nl.fd < 0)
+  {
+    job->error = errno;
+    return;
+  }
+
+  nl.rx_buffer = xmalloc(NL_RX_SIZE);
+  uint size = 0;
+  nl_request_dump_link(&nl, AF_UNSPEC, RTEXT_FILTER_SKIP_STATS);
+  if (nl_collect_snapshot(&nl, job, &size))
+  {
+    job->addr_pos = job->len;
+    nl_request_dump_addr(&nl, AF_INET);
+    if (nl_collect_snapshot(&nl, job, &size))
+    {
+      nl_request_dump_addr(&nl, AF_INET6);
+      nl_collect_snapshot(&nl, job, &size);
+    }
+  }
+  job->error = nl.error;
+  xfree(nl.rx_buffer);
+  close(nl.fd);
+}
+
+static void
+nl_iface_cancel(void)
+{
+  rfree(nl_iface_scan.request);
+  rfree(nl_iface_scan.apply);
+  xfree(nl_iface_scan.data);
+  memset(&nl_iface_scan, 0, sizeof(nl_iface_scan));
+}
+
+static void
+nl_iface_apply(void *unused UNUSED)
+{
+  if (nl_iface_scan.generation != nl_iface_generation)
+  {
+    struct iface *i;
+    WALK_LIST(i, iface_list)
+      if_end_partial_update(i);
+    nl_iface_cancel();
+    kif_request_scan();
+    return;
+  }
+
+  btime deadline = current_time_now() + 5 MS;
+  for (uint count = 0; nl_iface_scan.pos < nl_iface_scan.len; count++)
+  {
+    if (nl_iface_scan.pos == nl_iface_scan.addr_pos)
+      nl_resolve_masters();
+
+    struct nlmsghdr *h = (void *) (nl_iface_scan.data + nl_iface_scan.pos);
+    if (h->nlmsg_type == RTM_NEWLINK)
+      nl_parse_link(h, 1);
+    else if (h->nlmsg_type == RTM_NEWADDR)
+      nl_parse_addr(h, 1);
+
+    nl_iface_scan.pos += NLMSG_ALIGN(h->nlmsg_len);
+    if (count == 255 || current_time_now() >= deadline)
+    {
+      ev_schedule_work(nl_iface_scan.apply);
+      return;
+    }
+  }
+
+  if (nl_iface_scan.pos == nl_iface_scan.addr_pos)
+    nl_resolve_masters();
+
+  nl_iface_cancel();
+  if_end_update();
+}
+
+static void
+nl_iface_done(struct io_job *io, void *unused UNUSED)
+{
+  struct nl_snapshot_job *job = (void *) io;
+  nl_iface_scan.request = NULL;
+  if (job->error || nl_iface_scan.generation != nl_iface_generation)
+  {
+    if (job->error)
+      log(L_WARN "KRT: Incomplete interface scan: %M", job->error);
+    kif_request_scan();
+    return;
+  }
+
+  nl_iface_scan.data = job->data;
+  nl_iface_scan.len = job->len;
+  nl_iface_scan.addr_pos = job->addr_pos;
+  nl_iface_scan.apply = ev_new_init(krt_pool, nl_iface_apply, NULL);
+  job->data = NULL;
+  if_start_update();
+  ev_schedule_work(nl_iface_scan.apply);
+}
+
+static void
+nl_snapshot_free(struct io_job *io)
+{
+  struct nl_snapshot_job *job = (void *) io;
+  xfree(job->data);
+  xfree(job);
+}
+
+void
+kif_do_scan(struct kif_proto *p UNUSED)
+{
+  if (!io_loop_running || !config->router_id)
+  {
+    kif_scan_initial();
+    return;
+  }
+
+  if (nl_iface_scan.request || nl_iface_scan.apply)
+    return;
+
+  struct nl_snapshot_job *job = xmalloc(sizeof(*job));
+  *job = (struct nl_snapshot_job) {
+    .job = { .run = nl_iface_run, .done = nl_iface_done, .free = nl_snapshot_free },
+  };
+
+  nl_iface_scan.generation = nl_iface_generation;
+  nl_iface_scan.request = io_submit_job(krt_pool, IO_QUEUE_KERNEL, &job->job, NULL);
+  if (!nl_iface_scan.request)
+  {
+    nl_snapshot_free(&job->job);
+    kif_request_scan();
+  }
 }
 
 
@@ -1538,8 +1735,8 @@ nh_bufsize(struct nexthop *nh)
   return rv;
 }
 
-static int
-nl_send_route(struct krt_proto *p, rte *e, int op, u32 nhid)
+static struct nlmsghdr *
+nl_route_message(struct krt_proto *p, rte *e, int op, u32 nhid)
 {
   eattr *ea;
   net *net = e->net;
@@ -1555,12 +1752,11 @@ nl_send_route(struct krt_proto *p, rte *e, int op, u32 nhid)
   } *r;
 
   int rsize = sizeof(*r) + bufsize;
-  r = alloca(rsize);
+  r = xmalloc(rsize);
 
   DBG("nl_send_route(%N,op=%x)\n", net->n.addr, op);
 
-  bzero(&r->h, sizeof(r->h));
-  bzero(&r->r, sizeof(r->r));
+  memset(r, 0, rsize);
   r->h.nlmsg_type = op ? RTM_NEWROUTE : RTM_DELROUTE;
   r->h.nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg));
   r->h.nlmsg_flags = op | NLM_F_REQUEST | NLM_F_ACK;
@@ -1693,8 +1889,7 @@ nl_send_route(struct krt_proto *p, rte *e, int op, u32 nhid)
     }
 
 done:
-  /* Ignore missing for DELETE */
-  return nl_exchange(&r->h, (op == NL_OP_DELETE));
+  return &r->h;
 }
 
 static inline int
@@ -1739,43 +1934,231 @@ nl_allow_replace(struct krt_proto *p, rte *new, rte *old)
   return (a->dest == RTD_UNICAST) && ipa_nonzero(a->nh.gw);
 }
 
-void
-krt_replace_rte(struct krt_proto *p, net *n UNUSED, rte *new, rte *old)
-{
-  int err = 0;
-  u32 nhid = 0;
+struct nl_route_write {
+  struct io_job job;
+  struct krt_proto *proto;
+  struct nlmsghdr *remove, *install, *replace_old;
+  struct krt_pending_write pending;
+  u32 rte_id, nhid;
+  int error;
+  bool had_old;
+};
 
-  if (new && !krt_nh_select(p, new, &nhid))
+/* The serialized write queue owns this socket. The main loop uses separate
+   sockets for notifications and for operations that still run synchronously. */
+static int
+nl_write_message(struct nlmsghdr *msg, btime deadline)
+{
+  static struct nl_sock nl = { .fd = -1 };
+  static byte rx[NL_RX_SIZE];
+
+  if (nl.fd < 0)
   {
-    bmap_clear(&p->sync_map, new->id);
-    krt_nh_route_result(p, -1, 0, 1);
+    nl.fd = socket(PF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (nl.fd < 0)
+      return errno;
+    nl.rx_buffer = rx;
+    nl_set_cap_ack(&nl, 1);
+  }
+
+  nl.round_end = deadline;
+  nl_send(&nl, msg);
+  struct nlmsghdr *reply;
+  while ((reply = nl_get_reply(&nl)))
+  {
+    if (reply->nlmsg_type != NLMSG_ERROR)
+      continue;
+    if (NLMSG_PAYLOAD(reply, 0) < sizeof(struct nlmsgerr))
+      return EBADMSG;
+
+    int status = ((struct nlmsgerr *) NLMSG_DATA(reply))->error;
+    if ((msg->nlmsg_type == RTM_DELROUTE || msg->nlmsg_type == RTM_DELNEIGH ||
+         msg->nlmsg_type == RTM_DELLINK) && (status == -ESRCH || status == -ENOENT || status == -ENODEV))
+      return 0;
+    return status <= 0 ? -status : EBADMSG;
+  }
+
+  close(nl.fd);
+  nl.fd = -1;
+  return nl.error ?: EIO;
+}
+
+static void
+nl_route_write_run(struct io_job *io)
+{
+  struct nl_route_write *job = (void *) io;
+  if (job->remove)
+    job->error = nl_write_message(job->remove, io->deadline);
+  if (job->install && !job->error)
+    job->error = nl_write_message(job->install, io->deadline);
+}
+
+static void
+nl_route_write_done(struct io_job *io, void *unused UNUSED)
+{
+  struct nl_route_write *job = (void *) io;
+  struct krt_proto *p = job->proto;
+  bool latest = krt_untrack_write(p, &job->pending);
+  krt_write_complete(p);
+
+  if (job->error)
+  {
+    p->last_write_error = job->error;
+    log_rl(&rl_netlink_err, L_WARN "%s: kernel route operation %lu failed: %M", p->p.name, io->id, job->error);
+    if (!p->sys.closing)
+      krt_request_scan(p);
+  }
+
+  if (p->sys.closing)
+  {
+    if (!p->pending_writes || !EMPTY_LIST(p->sys.cleanup_routes))
+      tm_start(p->sys.cleanup_timer, 0);
     return;
   }
 
-  if (old && new && nl_allow_replace(p, new, old))
+  if (latest && io->generation != config_generation)
+    krt_request_scan(p);
+  else if (latest && job->install)
   {
-    err = nl_send_route(p, new, NL_OP_REPLACE, nhid);
-  }
-  else
-  {
-    if (old)
-      err = nl_send_route(p, old, NL_OP_DELETE, 0);
-
-    if (new && (!p->sys.nh || !err))
-      err = nl_send_route(p, new, NL_OP_ADD, nhid);
-  }
-
-  if (new)
-  {
-    if (err < 0)
-      bmap_clear(&p->sync_map, new->id);
-    else
-      bmap_set(&p->sync_map, new->id);
+    net *n = net_find(p->p.main_channel->table, &job->pending.dst.n);
+    if (n && n->routes && n->routes->id == job->rte_id)
+    {
+      if (job->error)
+        bmap_clear(&p->sync_map, job->rte_id);
+      else
+        bmap_set(&p->sync_map, job->rte_id);
+    }
   }
 
-  krt_nh_route_result(p, err, nhid, !!old);
+  krt_nh_route_result(p, job->error ? -1 : 0, job->nhid, job->had_old);
 }
 
+static void
+nl_route_write_free(struct io_job *io)
+{
+  struct nl_route_write *job = (void *) io;
+  xfree(job->remove);
+  xfree(job->install);
+  xfree(job->replace_old);
+  xfree(job);
+}
+
+static void
+nl_merge_route(struct io_job *new_io, struct io_job *old_io)
+{
+  struct nl_route_write *job = (void *) new_io;
+  struct nl_route_write *old = (void *) old_io;
+
+  /* Only the oldest expected route was ever in the kernel. An atomic
+   * replacement normally has no delete, so keep its old key for this merge. */
+  struct nlmsghdr *base = old->replace_old ?: old->remove;
+  old->remove = job->remove;
+  old->replace_old = job->replace_old;
+  job->remove = base;
+  job->replace_old = NULL;
+  job->had_old |= old->had_old;
+}
+
+static bool
+nl_try_coalesce(struct nl_route_write *job, struct krt_pending_write *prev)
+{
+  if (!prev || !prev->mergeable || !job->pending.mergeable || prev->metric != job->pending.metric)
+    return false;
+
+  if (!io_replace_pending(prev->request, &job->job, nl_merge_route))
+    return false;
+
+  struct nl_route_write *old = SKIP_BACK(struct nl_route_write, pending, prev);
+  job->pending.request = prev->request;
+  krt_track_write(job->proto, &job->pending);
+  job->proto->sys.wrote_routes |= !!job->install;
+  nl_route_write_free(&old->job);
+  return true;
+}
+
+static bool
+nl_enqueue_route(struct nl_route_write *job)
+{
+  struct krt_proto *p = job->proto;
+  bool track = !p->sys.closing && job->pending.dst.n.length;
+  struct krt_pending_write *prev = track ? krt_find_write(p, &job->pending.dst.n) : NULL;
+  if (nl_try_coalesce(job, prev))
+    return true;
+
+  if (p->pending_writes < KRT_MAX_PENDING_WRITES)
+    job->pending.request = io_submit_job(p->p.pool, IO_QUEUE_KERNEL_WRITE, &job->job, NULL);
+  if (job->pending.request)
+  {
+    if (track)
+      krt_track_write(p, &job->pending);
+    p->pending_writes++;
+    p->sys.wrote_routes |= !!job->install;
+    return true;
+  }
+
+  if (prev)
+    krt_untrack_write(p, prev);
+  nl_route_write_free(&job->job);
+  return false;
+}
+
+static struct nl_route_write *
+nl_new_route_write(struct krt_proto *p)
+{
+  struct nl_route_write *job = xmalloc(sizeof(*job));
+  *job = (struct nl_route_write) {
+    .job = { .run = nl_route_write_run, .done = nl_route_write_done, .free = nl_route_write_free },
+    .proto = p,
+  };
+  return job;
+}
+
+void
+krt_replace_rte(struct krt_proto *p, net *n, rte *new, rte *old)
+{
+  if (p->sys.closing)
+    return;
+
+  u32 nhid = 0;
+  int nh_ready = new ? krt_nh_select(p, new, &nhid) : 1;
+  if (nh_ready <= 0)
+  {
+    bmap_clear(&p->sync_map, new->id);
+    if (!nh_ready)
+      krt_nh_route_result(p, -1, 0, 1);
+    else
+      krt_request_scan(p);
+    return;
+  }
+
+  struct nl_route_write *job = nl_new_route_write(p);
+  job->had_old = !!old;
+  job->nhid = nhid;
+  net_copy(&job->pending.dst.n, n->n.addr);
+  u32 old_metric = old ? ea_get_int(old->attrs->eattrs, EA_KRT_METRIC, 0) : 0;
+  u32 new_metric = new ? ea_get_int(new->attrs->eattrs, EA_KRT_METRIC, 0) : 0;
+  job->pending.metric = KRT_CF->sys.metric ?: (new ? new_metric : old_metric);
+  job->pending.mergeable = KRT_CF->sys.metric || !old || !new || old_metric == new_metric;
+
+  bool replace = old && new && nl_allow_replace(p, new, old);
+  if (old)
+  {
+    struct nlmsghdr *message = nl_route_message(p, old, NL_OP_DELETE, 0);
+    if (replace)
+      job->replace_old = message;
+    else
+      job->remove = message;
+  }
+  if (new)
+  {
+    job->install = nl_route_message(p, new, replace ? NL_OP_REPLACE : NL_OP_ADD, nhid);
+    job->rte_id = new->id;
+    bmap_clear(&p->sync_map, new->id);
+  }
+
+  if (!nl_enqueue_route(job))
+    krt_request_scan(p);
+}
 
 #define SKIP0(ARG, ...) do { DBG("KRT: Ignoring route - " ARG, ##__VA_ARGS__); return; } while(0)
 #define SKIP(ARG, ...)  do { DBG("KRT: Ignoring route %N - " ARG, &dst, ##__VA_ARGS__); return; } while(0)
@@ -1862,6 +2245,8 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
   p = HASH_FIND(nl_table_map, RTH, i->rtm_family, table_id);
   if (!p)
     SKIP("unknown table %u\n", table_id);
+  if (s->scan && (!p->scanning || (s->proto && s->proto != p)))
+    return;
 
   if (a[RTA_SRC] && (p->p.net_type != NET_IP6_SADR))
     SKIP("src prefix for non-SADR channel\n");
@@ -1906,14 +2291,22 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
       krt_src = KRT_SRC_ALIEN;
     }
 
+  if (!s->scan)
+  {
+    p->sys.route_generation++;
+    nl_route_generation++;
+  }
+
   if (a[RTA_NH_ID] && i->rtm_type == RTN_UNICAST)
   {
     nhid = rta_get_u32(a[RTA_NH_ID]);
     if (!a[RTA_MULTIPATH] && (!a[RTA_OIF] || (krt_src == KRT_SRC_BIRD)) &&
-	!nl_nh_read(&s->nh_readback, nhid, &nh_gateway, &oif, &nh_flags) && !a[RTA_OIF])
+	!nl_nh_read(s->nh_readback, nhid, &nh_gateway, &oif, &nh_flags) && !a[RTA_OIF])
     {
       if (s->scan && krt_src == KRT_SRC_BIRD)
-	p->scan_incomplete = 1;
+        p->scan_incomplete = 1;
+      else if (!s->scan)
+        krt_request_scan(p);
       SKIP("unresolved nexthop object %u", nhid);
     }
   }
@@ -2174,30 +2567,370 @@ nl_parse_route(struct nl_parse_state *s, struct nlmsghdr *h)
   lp_flush(s->pool);
 }
 
+struct nl_route_dump {
+  struct nl_sock nl;
+  struct nl_nh_db *nh_readback;
+  int af;
+  uint table;
+  bool had_data;
+  byte rx[NL_RX_SIZE];
+};
+
+struct nl_route_batch {
+  struct io_job job;
+  struct nl_route_dump *dump;
+  byte *data;
+  uint len;
+  bool finished;
+};
+
+struct nl_route_scan {
+  struct nl_parse_state parse;
+  struct io_request *request;
+  struct nl_route_dump *dump;
+  event *event;
+  byte *data;
+  uint pos, len;
+  u64 generation;
+  bool finished;
+  bool cleanup_found;
+  uint cleanup_count;
+  list cleanup_routes;
+};
+
+static struct nl_route_scan *nl_shared_route_scan;
+static struct krt_proto *nl_cleanup_owner;
+
+static void
+nl_route_dump_free(struct nl_route_dump *dump)
+{
+  if (!dump)
+    return;
+  nl_nh_read_free(dump->nh_readback);
+  if (dump->nl.fd >= 0)
+    close(dump->nl.fd);
+  xfree(dump);
+}
+
+static void
+nl_route_batch_run(struct io_job *io)
+{
+  struct nl_route_batch *batch = (void *) io;
+  struct nl_route_dump *dump = batch->dump;
+  struct nl_sock *nl = &dump->nl;
+
+  if (nl->fd < 0)
+  {
+    nl->round_end = io->deadline;
+    nl->fd = socket(PF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+    if (nl->fd < 0 || (dump->af != AF_UNSPEC && nl_set_strict_chk(nl, 1) < 0))
+    {
+      nl->error = errno;
+      batch->finished = true;
+      return;
+    }
+
+    nl_request_dump_route(nl, dump->af, dump->table);
+  }
+
+  batch->data = xmalloc(2 * NL_RX_SIZE);
+  for (uint count = 0; count < 256 && batch->len < NL_RX_SIZE; count++)
+  {
+    struct nlmsghdr *h = nl_get_dump(nl);
+    if (!h)
+    {
+      /* Strict per-table dumps report an empty, unallocated FIB as missing. */
+      if (nl->kernel_error && !dump->had_data && dump->af != AF_UNSPEC &&
+          (nl->error == ENOENT || nl->error == ESRCH))
+        nl->error = 0;
+      batch->finished = true;
+      break;
+    }
+
+    if (!dump->nh_readback && h->nlmsg_type == RTM_NEWROUTE &&
+        h->nlmsg_len >= NLMSG_LENGTH(sizeof(struct rtmsg)))
+    {
+      struct rtmsg *rt = NLMSG_DATA(h);
+      int left = RTM_PAYLOAD(h);
+      for (struct rtattr *attr = RTM_RTA(rt); RTA_OK(attr, left); attr = RTA_NEXT(attr, left))
+        if (attr->rta_type == RTA_NH_ID)
+        {
+          int error = nl_nh_snapshot(&dump->nh_readback, nl->deadline);
+          if (error)
+          {
+            nl->error = -error;
+            batch->finished = true;
+            return;
+          }
+          break;
+        }
+    }
+
+    memcpy(batch->data + batch->len, h, h->nlmsg_len);
+    batch->len += NLMSG_ALIGN(h->nlmsg_len);
+    dump->had_data = true;
+  }
+}
+
+static void
+nl_route_batch_done(struct io_job *io, void *data)
+{
+  struct nl_route_batch *batch = (void *) io;
+  struct nl_route_scan *scan = data;
+
+  scan->request = NULL;
+  scan->dump = batch->dump;
+  scan->parse.nh_readback = scan->dump->nh_readback;
+  scan->data = batch->data;
+  scan->pos = 0;
+  scan->len = batch->len;
+  scan->finished = batch->finished;
+  batch->dump = NULL;
+  batch->data = NULL;
+  ev_schedule_work(scan->event);
+}
+
+static void
+nl_route_batch_free(struct io_job *io)
+{
+  struct nl_route_batch *batch = (void *) io;
+  nl_route_dump_free(batch->dump);
+  xfree(batch->data);
+  xfree(batch);
+}
+
+static bool
+nl_route_scan_next(struct nl_route_scan *scan)
+{
+  struct nl_route_batch *batch = xmalloc(sizeof(*batch));
+  *batch = (struct nl_route_batch) {
+    .job = { .run = nl_route_batch_run, .done = nl_route_batch_done, .free = nl_route_batch_free },
+    .dump = scan->dump,
+  };
+
+  scan->request = io_submit_job(krt_pool, IO_QUEUE_KERNEL, &batch->job, scan);
+  if (!scan->request)
+  {
+    scan->dump->nl.error = errno;
+    xfree(batch);
+    return false;
+  }
+
+  scan->dump = NULL;
+  return true;
+}
+
+static void
+nl_route_scan_free(struct nl_route_scan *scan)
+{
+  if (!scan)
+    return;
+
+  rfree(scan->request);
+  rfree(scan->event);
+  if (scan->dump)
+  {
+    struct nl_route_batch *batch = xmalloc(sizeof(*batch));
+    *batch = (struct nl_route_batch) { .job.free = nl_route_batch_free, .dump = scan->dump };
+    io_dispose_job(IO_QUEUE_KERNEL, &batch->job);
+  }
+  struct nl_route_write *job;
+  WALK_LIST_FIRST(job, scan->cleanup_routes)
+  {
+    rem_node(&job->job.n);
+    nl_route_write_free(&job->job);
+  }
+  xfree(scan->data);
+  xfree(scan);
+}
+
+/* Use the actual FIB keys during shutdown. The channels and their export maps
+ * may already be gone, and an earlier timed-out write may still have succeeded. */
+#define NL_CLEANUP_BATCH 65536
+
+static bool
+nl_cleanup_route(struct nl_route_scan *scan, struct nlmsghdr *h)
+{
+  struct krt_proto *p = scan->parse.proto;
+  if (h->nlmsg_type != RTM_NEWROUTE || NLMSG_PAYLOAD(h, 0) < sizeof(struct rtmsg))
+    return false;
+
+  struct rtmsg *rt = NLMSG_DATA(h);
+  if (rt->rtm_family != p->af || rt->rtm_protocol != RTPROT_BIRD ||
+      (rt->rtm_flags & RTM_F_CLONED) || rt->rtm_tos)
+    return false;
+
+  uint table = rt->rtm_table;
+  u32 metric = 0;
+  struct rtattr *dst = NULL, *src = NULL;
+  struct {
+    struct nlmsghdr h;
+    struct rtmsg rt;
+    byte attrs[128];
+  } message = {
+    .h = { .nlmsg_type = RTM_DELROUTE, .nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK,
+	   .nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)) },
+    .rt = { .rtm_family = rt->rtm_family, .rtm_protocol = RTPROT_BIRD,
+	    .rtm_dst_len = rt->rtm_dst_len, .rtm_src_len = rt->rtm_src_len,
+	    .rtm_scope = RT_SCOPE_NOWHERE, .rtm_table = rt->rtm_table },
+  };
+
+#ifdef HAVE_MPLS_KERNEL
+  if (p->af == AF_MPLS)
+  {
+    message.rt.rtm_scope = RT_SCOPE_UNIVERSE;
+    message.rt.rtm_type = RTN_UNICAST;
+  }
+#endif
+
+  int left = RTM_PAYLOAD(h);
+  for (struct rtattr *a = RTM_RTA(rt); RTA_OK(a, left); a = RTA_NEXT(a, left))
+  {
+    uint len = RTA_PAYLOAD(a);
+    switch (a->rta_type)
+    {
+    case RTA_TABLE:
+      if (len != sizeof(u32))
+	return false;
+      table = rta_get_u32(a);
+      break;
+    case RTA_PRIORITY:
+      if (len != sizeof(u32))
+	return false;
+      metric = rta_get_u32(a);
+      break;
+    case RTA_DST:
+    case RTA_SRC:
+      if (!len || len > sizeof(ip6_addr))
+	return false;
+      if (a->rta_type == RTA_DST)
+	dst = a;
+      else
+	src = a;
+      break;
+    }
+  }
+
+  if (left || (table != krt_table_id(p)) ||
+      (KRT_CF->sys.metric && metric != KRT_CF->sys.metric))
+    return false;
+
+  if (scan->cleanup_count >= NL_CLEANUP_BATCH)
+    return true;
+
+  if (table >= 256)
+    nl_add_attr_u32(&message.h, sizeof(message), RTA_TABLE, table);
+  else
+    message.rt.rtm_table = table;
+  if (metric)
+    nl_add_attr_u32(&message.h, sizeof(message), RTA_PRIORITY, metric);
+  if (dst)
+    nl_add_attr(&message.h, sizeof(message), RTA_DST, RTA_DATA(dst), RTA_PAYLOAD(dst));
+  if (src)
+    nl_add_attr(&message.h, sizeof(message), RTA_SRC, RTA_DATA(src), RTA_PAYLOAD(src));
+
+  struct nl_route_write *job = nl_new_route_write(p);
+  uint size = NLMSG_ALIGN(message.h.nlmsg_len);
+  job->remove = xmalloc(size);
+  memcpy(job->remove, &message, size);
+  add_tail(&scan->cleanup_routes, &job->job.n);
+  scan->cleanup_count++;
+  return true;
+}
+
+static void
+nl_route_scan_apply(void *data)
+{
+  struct nl_route_scan *scan = data;
+  btime deadline = current_time_now() + 5 MS;
+
+  u64 generation = scan->parse.proto ? scan->parse.proto->sys.route_generation : nl_route_generation;
+  if (scan->generation != generation)
+  {
+    scan->dump->nl.error = EAGAIN;
+    scan->finished = true;
+    scan->pos = scan->len;
+  }
+
+  for (uint count = 0; scan->pos < scan->len; count++)
+  {
+    struct nlmsghdr *h = (void *) (scan->data + scan->pos);
+    if (scan->parse.proto && scan->parse.proto->sys.closing)
+      scan->cleanup_found |= nl_cleanup_route(scan, h);
+    else if (h->nlmsg_type == RTM_NEWROUTE || h->nlmsg_type == RTM_DELROUTE)
+      nl_parse_route(&scan->parse, h);
+
+    scan->pos += NLMSG_ALIGN(h->nlmsg_len);
+    if (count == 255 || current_time_now() >= deadline)
+    {
+      ev_schedule_work(scan->event);
+      return;
+    }
+  }
+
+  xfree(scan->data);
+  scan->data = NULL;
+  if (!scan->finished && nl_route_scan_next(scan))
+    return;
+
+  int err = scan->dump->nl.error;
+  struct krt_proto *p = scan->parse.proto;
+  bool cleanup_found = scan->cleanup_found;
+  if (p)
+    p->sys.scan = NULL;
+  else
+    nl_shared_route_scan = NULL;
+
+  /* Deleting a route during its dump would invalidate the dump iterator. */
+  if (p && p->sys.closing && !err && !EMPTY_LIST(scan->cleanup_routes))
+  {
+    add_tail_list(&p->sys.cleanup_routes, &scan->cleanup_routes);
+    init_list(&scan->cleanup_routes);
+  }
+  nl_route_scan_free(scan);
+
+  if (err && err != EAGAIN)
+    log(L_WARN "KRT: Incomplete netlink route scan: %M", err);
+
+  if (p && p->sys.closing)
+  {
+    p->scanning = false;
+    if (err)
+      p->last_write_error = err;
+    if (!err && !cleanup_found)
+      p->sys.cleanup = false;
+    tm_start(p->sys.cleanup_timer, err ? 2 S : 10 MS);
+    return;
+  }
+  krt_scan_complete(p, !err);
+}
+
 void
 krt_do_scan(struct krt_proto *p)
 {
-  struct nl_parse_state s = {
-    .proto = p,
-    .pool = nl_linpool,
-    .scan = 1,
+  struct nl_route_dump *dump = xmalloc(sizeof(*dump));
+  dump->nl = (struct nl_sock) { .fd = -1, .dump = true, .rx_buffer = dump->rx };
+  dump->af = p && nl_strict_scans ? p->af : AF_UNSPEC;
+  dump->table = p && nl_strict_scans ? krt_table_id(p) : 0;
+
+  struct nl_route_scan *scan = xmalloc(sizeof(*scan));
+  *scan = (struct nl_route_scan) {
+    .parse = { .proto = p, .pool = nl_linpool, .scan = 1 },
+    .dump = dump,
+    .generation = p ? p->sys.route_generation : nl_route_generation,
   };
-
-  /* Table-specific scan or shared scan */
+  init_list(&scan->cleanup_routes);
+  scan->event = ev_new_init(krt_pool, nl_route_scan_apply, scan);
   if (p)
-    nl_request_dump_route(p->af, krt_table_id(p));
+    p->sys.scan = scan;
   else
-    nl_request_dump_route(AF_UNSPEC, 0);
+    nl_shared_route_scan = scan;
 
-  struct nlmsghdr *h;
-  while (h = nl_get_scan())
+  if (!nl_route_scan_next(scan))
   {
-    if (h->nlmsg_type == RTM_NEWROUTE || h->nlmsg_type == RTM_DELROUTE)
-      nl_parse_route(&s, h);
-    else
-      log(L_DEBUG "nl_scan_fire: Unknown packet received (type=%d)", h->nlmsg_type);
+    scan->finished = true;
+    ev_schedule_work(scan->event);
   }
-  nl_nh_read_free(s.nh_readback);
 }
 
 
@@ -2225,8 +2958,216 @@ static HASH(struct kbr_proto) nl_bridge_map;
 
 HASH_DEFINE_REHASH_FN(BRH, struct kbr_proto);
 
-static int
-nl_send_fdb(const net_addr *n0, rte *e, int op, int tunnel)
+struct nl_bridge_fdb {
+  node n;
+  struct nl_bridge_fdb *next;
+  struct nlmsghdr *message;
+};
+
+#define BF_KEY(e) e->message
+#define BF_NEXT(e) e->next
+#define BF_EQ(a, b) \
+  ((a)->nlmsg_len == (b)->nlmsg_len && \
+   !memcmp(NLMSG_DATA(a), NLMSG_DATA(b), NLMSG_PAYLOAD(a, 0)))
+#define BF_FN(a) mem_hash(NLMSG_DATA(a), NLMSG_PAYLOAD(a, 0))
+#define BF_REHASH bridge_fdb_rehash
+#define BF_PARAMS /8, *1, 2, 2, 6, 20
+
+HASH_DEFINE_REHASH_FN(BF, struct nl_bridge_fdb);
+
+static void
+nl_bridge_forget_fdb(struct kbr_proto *p, struct nl_bridge_fdb *entry)
+{
+  HASH_REMOVE2(p->fdb_hash, BF, p->p.pool, entry);
+  rem_node(&entry->n);
+  xfree(entry->message);
+  xfree(entry);
+}
+
+static void
+nl_bridge_record_fdb(struct kbr_proto *p, struct nlmsghdr *message, bool present)
+{
+  struct nl_bridge_fdb *entry = HASH_FIND(p->fdb_hash, BF, message);
+  if (!present)
+  {
+    if (entry)
+      nl_bridge_forget_fdb(p, entry);
+    return;
+  }
+
+  if (entry)
+    return;
+
+  entry = xmalloc(sizeof(*entry));
+  *entry = (struct nl_bridge_fdb) { .message = xmalloc(message->nlmsg_len) };
+  memcpy(entry->message, message, message->nlmsg_len);
+  entry->message->nlmsg_type = RTM_DELNEIGH;
+  entry->message->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  HASH_INSERT2(p->fdb_hash, BF, p->p.pool, entry);
+  add_tail(&p->owned_fdb, &entry->n);
+}
+
+static bool
+nl_bridge_write_uncertain(int error)
+{
+  return error == ETIMEDOUT || error == EAGAIN || error == EINTR ||
+         error == ENOBUFS || error == EBADMSG || error == EOVERFLOW || error == EIO;
+}
+
+struct nl_bridge_write {
+  struct io_job job;
+  struct kbr_proto *bridge;
+  struct nlmsghdr *message[4], *replaced;
+  int result[4];
+  net_addr_eth dst;
+  uint len, rte_id, tunnel;
+  int error;
+  bool install, vlan, stop_on_error, track_fdb;
+};
+
+static bool nl_bridge_submit(struct nl_bridge_write *job);
+
+static void
+nl_bridge_write_run(struct io_job *io)
+{
+  struct nl_bridge_write *job = (void *) io;
+  for (uint i = 0; i < job->len; i++)
+  {
+    int error = nl_write_message(job->message[i], io->deadline);
+    job->result[i] = error;
+    if (error && !job->error)
+      job->error = error;
+    if (error && job->stop_on_error && job->message[i]->nlmsg_type == RTM_SETLINK)
+      break;
+  }
+}
+
+static void
+nl_bridge_write_done(struct io_job *io, void *unused UNUSED)
+{
+  struct nl_bridge_write *job = (void *) io;
+  struct kbr_proto *p = job->bridge;
+  p->pending_writes--;
+  if (job->error)
+    log_rl(&rl_netlink_err, L_WARN "%s: Bridge update failed: %M", p->p.name, job->error);
+
+  if (job->track_fdb)
+    for (uint i = 0; i < job->len; i++)
+    {
+      struct nlmsghdr *message = job->message[i];
+      int error = job->result[i];
+      if (message->nlmsg_type == RTM_NEWNEIGH)
+      {
+        if (!error && job->replaced)
+          nl_bridge_record_fdb(p, job->replaced, false);
+        if (!error || nl_bridge_write_uncertain(error))
+          nl_bridge_record_fdb(p, message, true);
+      }
+      else if (!error)
+        nl_bridge_record_fdb(p, message, false);
+    }
+
+  if (p->closing)
+  {
+    if (job->error && !job->install && !job->vlan)
+    {
+      /* Keep the encoded deletes for retry, even after channel teardown. */
+      struct nl_bridge_write *retry = xmalloc(sizeof(*retry));
+      *retry = *job;
+      retry->job.n = (node) {};
+      retry->job.deadline = 0;
+      retry->error = 0;
+      retry->track_fdb = false;
+      retry->replaced = NULL;
+      job->len = 0;
+      add_tail(&p->stop_writes, &retry->job.n);
+      p->flush_retry = true;
+    }
+
+    if (!p->pending_writes || !EMPTY_LIST(p->stop_writes))
+      if (!tm_active(p->stop_timer) || tm_remains(p->stop_timer) > 50 MS)
+        tm_start(p->stop_timer, p->flush_retry ? 1 S : 0);
+    return;
+  }
+
+  if (job->install)
+  {
+    net *n = net_find(p->p.main_channel->table, (const net_addr *) &job->dst);
+    for (rte *e = n ? n->routes : NULL; e; e = e->next)
+      if (e->id == job->rte_id)
+      {
+        if (job->error)
+          bmap_clear(&p->sync_map[job->tunnel], e->id);
+        else
+          bmap_set(&p->sync_map[job->tunnel], e->id);
+        break;
+      }
+  }
+
+  if (job->error || job->vlan)
+    tm_start(p->scan_timer, job->error ? 1 S : 100 MS);
+
+  kbr_write_progress(p);
+}
+
+static void
+nl_bridge_write_free(struct io_job *io)
+{
+  struct nl_bridge_write *job = (void *) io;
+  for (uint i = 0; i < job->len; i++)
+    xfree(job->message[i]);
+  xfree(job->replaced);
+  xfree(job);
+}
+
+static struct nl_bridge_write *
+nl_bridge_write_new(struct kbr_proto *p)
+{
+  struct nl_bridge_write *job = xmalloc(sizeof(*job));
+  *job = (struct nl_bridge_write) {
+    .job = { .run = nl_bridge_write_run, .done = nl_bridge_write_done, .free = nl_bridge_write_free },
+    .bridge = p,
+  };
+  return job;
+}
+
+static bool
+nl_bridge_submit(struct nl_bridge_write *job)
+{
+  struct kbr_proto *p = job->bridge;
+  if (p->pending_writes >= KRT_MAX_PENDING_WRITES ||
+      !io_submit_job(p->p.pool, IO_QUEUE_KERNEL_WRITE, &job->job, NULL))
+    return false;
+
+  p->pending_writes++;
+  return true;
+}
+
+static void
+nl_bridge_queue(struct nl_bridge_write *job)
+{
+  struct kbr_proto *p = job->bridge;
+  if (!job->len)
+  {
+    nl_bridge_write_free(&job->job);
+    return;
+  }
+
+  if (p->closing)
+  {
+    add_tail(&p->stop_writes, &job->job.n);
+    return;
+  }
+
+  if (!nl_bridge_submit(job))
+  {
+    nl_bridge_write_free(&job->job);
+    tm_start(p->scan_timer, 1 S);
+  }
+}
+
+static struct nlmsghdr *
+nl_fdb_message(const net_addr *n0, rte *e, int op, int tunnel)
 {
   const net_addr_eth *n = (void *) n0;
 
@@ -2237,10 +3178,8 @@ nl_send_fdb(const net_addr *n0, rte *e, int op, int tunnel)
   } *r;
 
   int rsize = sizeof(*r) + 256;
-  r = alloca(rsize);
-
-  memset(&r->h, 0, sizeof(r->h));
-  memset(&r->n, 0, sizeof(r->n));
+  r = xmalloc(rsize);
+  memset(r, 0, rsize);
   r->h.nlmsg_type = op ? RTM_NEWNEIGH : RTM_DELNEIGH;
   r->h.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
   r->h.nlmsg_flags = op | NLM_F_REQUEST | NLM_F_ACK;
@@ -2273,60 +3212,50 @@ nl_send_fdb(const net_addr *n0, rte *e, int op, int tunnel)
     r->n.ndm_state |= NUD_PERMANENT;
   }
 
-  /* Ignore missing for DELETE */
-  return nl_exchange(&r->h, (op == NL_OP_DELETE));
+  return &r->h;
+}
+
+static void
+nl_change_fdb(struct kbr_proto *p, const net_addr *n, rte *new, rte *old, int tunnel, bool append)
+{
+  struct nl_bridge_write *job = nl_bridge_write_new(p);
+  bool replace = old && new && !append;
+  job->track_fdb = true;
+  if (replace)
+    job->replaced = nl_fdb_message(n, old, NL_OP_DELETE, tunnel);
+  if (old && !replace)
+    job->message[job->len++] = nl_fdb_message(n, old, NL_OP_DELETE, tunnel);
+  if (new)
+  {
+    job->message[job->len++] = nl_fdb_message(n, new, replace ? NL_OP_REPLACE : append ? NL_OP_APPEND : NL_OP_ADD, tunnel);
+    job->install = true;
+    job->rte_id = new->id;
+    job->tunnel = tunnel;
+    job->dst = *(const net_addr_eth *) n;
+    bmap_clear(&p->sync_map[tunnel], new->id);
+  }
+
+  nl_bridge_queue(job);
+}
+
+void
+kbr_remember_fdb(struct kbr_proto *p, const net_addr *n, rte *r, bool tunnel)
+{
+  struct nlmsghdr *message = nl_fdb_message(n, r, NL_OP_DELETE, tunnel);
+  nl_bridge_record_fdb(p, message, true);
+  xfree(message);
 }
 
 void
 kbr_replace_fdb(struct kbr_proto *p, const net_addr *n, rte *new, rte *old, int tunnel)
 {
-  int err = 0;
-
-  if (old && new)
-  {
-    err = nl_send_fdb(n, new, NL_OP_REPLACE, tunnel);
-  }
-  else
-  {
-    if (old)
-      nl_send_fdb(n, old, NL_OP_DELETE, tunnel);
-
-    if (new)
-      err = nl_send_fdb(n, new, NL_OP_ADD, tunnel);
-  }
-
-  if (new)
-  {
-    if (err < 0)
-      bmap_clear(&p->sync_map[tunnel], new->id);
-    else
-      bmap_set(&p->sync_map[tunnel], new->id);
-  }
-
-  if (err < 0)
-    log(L_WARN "NL error %m");
+  nl_change_fdb(p, n, new, old, tunnel, false);
 }
 
 void
 kbr_update_fdb(struct kbr_proto *p, const net_addr *n, rte *new, rte *old, int tunnel)
 {
-  int err = 0;
-
-  if (old)
-    nl_send_fdb(n, old, NL_OP_DELETE, tunnel);
-
-  if (new)
-  {
-    err = nl_send_fdb(n, new, NL_OP_APPEND, tunnel);
-
-    if (err < 0)
-      bmap_clear(&p->sync_map[tunnel], new->id);
-    else
-      bmap_set(&p->sync_map[tunnel], new->id);
-  }
-
-  if (err < 0)
-    log(L_WARN "NL error %m");
+  nl_change_fdb(p, n, new, old, tunnel, true);
 }
 
 #ifndef NDM_RTA
@@ -2379,8 +3308,11 @@ nl_parse_fdb(struct nl_parse_state *s, struct nlmsghdr *h)
 
   /* Do we know this bridge? */
   struct kbr_proto *p = HASH_FIND(nl_bridge_map, BRH, bridge_id);
-  if (!p)
+  if (!p || p->closing)
     return;
+
+  if (!s->scan && !(nd->ndm_flags & NTF_EXT_LEARNED))
+    p->scan_generation++;
 
   rta ra = {
     .source = RTS_BRIDGE,
@@ -2445,32 +3377,12 @@ nl_parse_fdb(struct nl_parse_state *s, struct nlmsghdr *h)
   kbr_got_fdb(p, &n, e, src, s->scan, tunnel);
 }
 
-void
-kbr_do_fdb_scan(struct kbr_proto *p)
-{
-  struct nl_parse_state s = {
-    .pool = nl_linpool,
-    .scan = 1,
-    .bridge_id = kbr_bridge_id(p),
-  };
-
-  struct nlmsghdr *h;
-
-  nl_request_dump_neigh(AF_BRIDGE, kbr_bridge_id(p));
-  while (h = nl_get_scan())
-  {
-    if (h->nlmsg_type == RTM_NEWNEIGH || h->nlmsg_type == RTM_DELNEIGH)
-      nl_parse_fdb(&s, h);
-  }
-}
-
-
 /*
  *	VLANs
  */
 
-static int
-nl_send_vlan(struct iface *i, uint vid, uint tid, uint flags, int op, int tunnel)
+static struct nlmsghdr *
+nl_vlan_message(struct iface *i, uint vid, uint tid, uint flags, int op, int tunnel)
 {
   struct {
     struct nlmsghdr h;
@@ -2479,10 +3391,8 @@ nl_send_vlan(struct iface *i, uint vid, uint tid, uint flags, int op, int tunnel
   } *r;
 
   int rsize = sizeof(*r) + 256;
-  r = alloca(rsize);
-
-  memset(&r->h, 0, sizeof(r->h));
-  memset(&r->i, 0, sizeof(r->i));
+  r = xmalloc(rsize);
+  memset(r, 0, rsize);
   r->h.nlmsg_type = op ? RTM_SETLINK : RTM_DELLINK;
   r->h.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
   r->h.nlmsg_flags = op | NLM_F_REQUEST | NLM_F_ACK;
@@ -2508,34 +3418,29 @@ nl_send_vlan(struct iface *i, uint vid, uint tid, uint flags, int op, int tunnel
 
   nl_close_attr(&r->h, afspec);
 
-  /* Ignore missing for DELETE */
-  return nl_exchange(&r->h, (op == NL_OP_DELETE));
+  return &r->h;
 }
 
 void
-kbr_update_vlan(struct iface *i, uint vid, bool new, bool old, bool new_tunnel, bool old_tunnel, uint new_vni, uint old_vni)
+kbr_update_vlan(struct kbr_proto *p, struct iface *i, uint vid, bool new, bool old, bool new_tunnel, bool old_tunnel, uint new_vni, uint old_vni)
 {
-  int err = 0;
-
   if ((old && new) && (old_tunnel == new_tunnel) && (old_vni == new_vni))
     return;
 
+  struct nl_bridge_write *job = nl_bridge_write_new(p);
+  job->vlan = true;
+  job->stop_on_error = true;
   if (old_tunnel)
-    nl_send_vlan(i, vid, old_vni, 0, NL_OP_DELETE, 1);
-
+    job->message[job->len++] = nl_vlan_message(i, vid, old_vni, 0, NL_OP_DELETE, 1);
   if (old && !new)
-    nl_send_vlan(i, vid, 0, 0, NL_OP_DELETE, 0);
-
+    job->message[job->len++] = nl_vlan_message(i, vid, 0, 0, NL_OP_DELETE, 0);
   if (new && !old)
-    err = nl_send_vlan(i, vid, 0, 0, NL_OP_ADD, 0);
+    job->message[job->len++] = nl_vlan_message(i, vid, 0, 0, NL_OP_ADD, 0);
+  if (new_tunnel)
+    job->message[job->len++] = nl_vlan_message(i, vid, new_vni, 0, NL_OP_ADD, 1);
 
-  if (new_tunnel && !err)
-    err = nl_send_vlan(i, vid, new_vni, 0, NL_OP_ADD, 1);
-
-  if (err < 0)
-    log(L_WARN "NL error %m");
+  nl_bridge_queue(job);
 }
-
 
 static void
 nl_parse_vlan(struct nl_parse_state *s, struct nlmsghdr *h)
@@ -2613,23 +3518,163 @@ nl_parse_vlan(struct nl_parse_state *s, struct nlmsghdr *h)
   }
 }
 
-void
-kbr_do_vlan_scan(struct kbr_proto *p)
+struct nl_bridge_scan_job {
+  struct nl_snapshot_job buffer;
+  uint ifindex;
+  bool vlan;
+};
+
+struct nl_bridge_scan {
+  struct io_request *request;
+  event *apply;
+  byte *data;
+  uint pos, len, vlan_end;
+  u64 generation;
+  bool preparing_vlans, fdb_started;
+};
+
+static void
+nl_bridge_scan_run(struct io_job *io)
 {
-  struct nl_parse_state s = {
-    .pool = nl_linpool,
-    .scan = 1,
-    .bridge_id = kbr_bridge_id(p),
+  struct nl_bridge_scan_job *job = (void *) io;
+  struct nl_snapshot_job *buffer = &job->buffer;
+  struct nl_sock nl = { .dump = true, .round_end = io->deadline };
+  nl.fd = socket(PF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
+  if (nl.fd < 0)
+  {
+    buffer->error = errno;
+    return;
+  }
+
+  nl.rx_buffer = xmalloc(NL_RX_SIZE);
+  uint size = 0;
+  if (job->vlan)
+  {
+    nl_request_dump_link(&nl, AF_BRIDGE, RTEXT_FILTER_BRVLAN | RTEXT_FILTER_SKIP_STATS);
+    if (!nl_collect_snapshot(&nl, buffer, &size))
+      goto done;
+    buffer->addr_pos = buffer->len;
+  }
+
+  nl_request_dump_neigh(&nl, AF_BRIDGE, job->ifindex);
+  nl_collect_snapshot(&nl, buffer, &size);
+
+done:
+  buffer->error = nl.error;
+  xfree(nl.rx_buffer);
+  close(nl.fd);
+}
+
+static void
+nl_bridge_scan_cancel(struct kbr_proto *p)
+{
+  struct nl_bridge_scan *scan = p->scan;
+  if (!scan)
+    return;
+  p->scan = NULL;
+  rfree(scan->request);
+  rfree(scan->apply);
+  xfree(scan->data);
+  xfree(scan);
+}
+
+static void
+nl_bridge_scan_apply(void *data)
+{
+  struct kbr_proto *p = data;
+  struct nl_bridge_scan *scan = p->scan;
+  if (scan->generation != p->scan_generation)
+  {
+    nl_bridge_scan_cancel(p);
+    kbr_scan_complete(p, false);
+    return;
+  }
+
+  struct nl_parse_state state = { .pool = nl_linpool, .scan = 1, .bridge_id = kbr_bridge_id(p) };
+  btime deadline = current_time_now() + 5 MS;
+  for (uint count = 0; ; count++)
+  {
+    if (!scan->fdb_started && scan->pos == scan->vlan_end)
+    {
+      bool ready = kbr_scan_vlan_ready(p, !scan->preparing_vlans);
+      scan->preparing_vlans = true;
+      if (!ready)
+      {
+        ev_schedule_work(scan->apply);
+        return;
+      }
+      scan->fdb_started = true;
+    }
+    if (scan->pos == scan->len)
+      break;
+
+    struct nlmsghdr *h = (void *) (scan->data + scan->pos);
+    if (scan->pos < scan->vlan_end)
+    {
+      if (h->nlmsg_type == RTM_NEWLINK)
+        nl_parse_vlan(&state, h);
+    }
+    else if (h->nlmsg_type == RTM_NEWNEIGH)
+      nl_parse_fdb(&state, h);
+
+    scan->pos += NLMSG_ALIGN(h->nlmsg_len);
+    lp_flush(nl_linpool);
+    if (count == 255 || current_time_now() >= deadline)
+    {
+      ev_schedule_work(scan->apply);
+      return;
+    }
+  }
+
+  nl_bridge_scan_cancel(p);
+  kbr_scan_complete(p, true);
+}
+
+static void
+nl_bridge_scan_done(struct io_job *io, void *data)
+{
+  struct nl_snapshot_job *buffer = (void *) io;
+  struct kbr_proto *p = data;
+  struct nl_bridge_scan *scan = p->scan;
+  scan->request = NULL;
+
+  if (buffer->error)
+  {
+    log_rl(&rl_netlink_err, L_WARN "%s: Incomplete bridge scan: %M", p->p.name, buffer->error);
+    nl_bridge_scan_cancel(p);
+    kbr_scan_complete(p, false);
+    return;
+  }
+
+  scan->data = buffer->data;
+  scan->len = buffer->len;
+  scan->vlan_end = buffer->addr_pos;
+  buffer->data = NULL;
+  ev_schedule_work(scan->apply);
+}
+
+void
+kbr_do_scan(struct kbr_proto *p)
+{
+  struct nl_bridge_scan_job *job = xmalloc(sizeof(*job));
+  *job = (struct nl_bridge_scan_job) {
+    .buffer.job = { .run = nl_bridge_scan_run, .done = nl_bridge_scan_done, .free = nl_snapshot_free },
+    .ifindex = kbr_bridge_id(p),
+    .vlan = p->vlan_filtering,
   };
 
-  struct nlmsghdr *h;
-
-  nl_request_dump_link(AF_BRIDGE, RTEXT_FILTER_BRVLAN |
-                                  RTEXT_FILTER_SKIP_STATS);
-  while (h = nl_get_scan())
+  struct nl_bridge_scan *scan = xmalloc(sizeof(*scan));
+  *scan = (struct nl_bridge_scan) {
+    .generation = p->scan_generation,
+    .apply = ev_new_init(p->p.pool, nl_bridge_scan_apply, p),
+  };
+  p->scan = scan;
+  scan->request = io_submit_job(p->p.pool, IO_QUEUE_KERNEL, &job->buffer.job, p);
+  if (!scan->request)
   {
-    if (h->nlmsg_type == RTM_NEWLINK || h->nlmsg_type == RTM_DELLINK)
-      nl_parse_vlan(&s, h);
+    nl_snapshot_free(&job->buffer.job);
+    nl_bridge_scan_cancel(p);
+    kbr_scan_complete(p, false);
   }
 }
 
@@ -2663,8 +3708,13 @@ nl_async_msg(struct nlmsghdr *h)
     {
     case RTM_NEWNEXTHOP:
     case RTM_DELNEXTHOP:
+      nl_route_generation++;
       HASH_WALK(nl_table_map, sys.hash_next, p)
-	krt_nh_notification(p, h);
+	{
+	  if (p->sys.nh)
+	    p->sys.route_generation++;
+	  krt_nh_notification(p, h);
+	}
       HASH_WALK_END;
       break;
 
@@ -2676,6 +3726,7 @@ nl_async_msg(struct nlmsghdr *h)
 
     case RTM_NEWLINK:
     case RTM_DELLINK:
+      nl_iface_generation++;
       DBG("KRT: Received async link notification (%d)\n", h->nlmsg_type);
       if (kif_proto)
 	nl_parse_link(h, 0);
@@ -2683,6 +3734,7 @@ nl_async_msg(struct nlmsghdr *h)
 
     case RTM_NEWADDR:
     case RTM_DELADDR:
+      nl_iface_generation++;
       DBG("KRT: Received async address notification (%d)\n", h->nlmsg_type);
       if (kif_proto)
 	nl_parse_addr(h, 0);
@@ -2697,7 +3749,6 @@ nl_async_msg(struct nlmsghdr *h)
     default:
       DBG("KRT: Received unknown async notification (%d)\n", h->nlmsg_type);
     }
-  nl_nh_read_free(s.nh_readback);
 }
 
 static int
@@ -2726,9 +3777,20 @@ nl_async_hook(sock *sk, uint size UNUSED)
 	   *  scan in near future.
 	   */
 	  log(L_WARN "Kernel dropped some netlink messages, will resync on next scan.");
+	  nl_route_generation++;
+	  nl_iface_generation++;
+	  kif_request_scan();
 	  HASH_WALK(nl_table_map, sys.hash_next, p)
+	  {
+	    p->sys.route_generation++;
 	    krt_nh_lost(p);
+	  }
 	  HASH_WALK_END;
+#ifdef CONFIG_BRIDGE
+	  HASH_WALK(nl_bridge_map, hash_next, p)
+	    p->scan_generation++;
+	  HASH_WALK_END;
+#endif
 	  return 1;	/* More data are likely to be ready */
 	}
       else if (errno != EWOULDBLOCK)
@@ -2745,9 +3807,20 @@ nl_async_hook(sock *sk, uint size UNUSED)
   if (m.msg_flags & MSG_TRUNC)
     {
       log(L_WARN "Netlink got truncated asynchronous message");
+      nl_route_generation++;
+      nl_iface_generation++;
+      kif_request_scan();
       HASH_WALK(nl_table_map, sys.hash_next, p)
+	{
+	  p->sys.route_generation++;
 	krt_nh_lost(p);
+	}
       HASH_WALK_END;
+#ifdef CONFIG_BRIDGE
+      HASH_WALK(nl_bridge_map, hash_next, p)
+	p->scan_generation++;
+      HASH_WALK_END;
+#endif
       return 1;
     }
   while (NLMSG_OK(h, len))
@@ -2864,6 +3937,65 @@ nl_subscribe_nexthops(void)
     log(L_WARN "KRT: Cannot subscribe to nexthop notifications: %m");
 }
 
+static void
+nl_cleanup_tick(timer *t)
+{
+  struct krt_proto *p = t->data;
+  if (nl_cleanup_owner && nl_cleanup_owner != p && p->sys.cleanup)
+  {
+    tm_start(t, 50 MS);
+    return;
+  }
+
+  if (p->sys.cleanup)
+    nl_cleanup_owner = p;
+
+  struct nl_route_write *job;
+  WALK_LIST_FIRST(job, p->sys.cleanup_routes)
+  {
+    if (p->pending_writes >= KRT_MAX_PENDING_WRITES)
+      return;
+
+    rem_node(&job->job.n);
+    if (!nl_enqueue_route(job))
+    {
+      tm_start(t, 50 MS);
+      return;
+    }
+  }
+
+  if (p->pending_writes || p->scanning)
+  {
+    tm_start(t, 50 MS);
+    return;
+  }
+
+  if (!p->sys.cleanup)
+  {
+    if (nl_cleanup_owner == p)
+      nl_cleanup_owner = NULL;
+    if (krt_nh_prepare_shutdown(p))
+      krt_shutdown_complete(p);
+    else
+      tm_start(t, 50 MS);
+    return;
+  }
+
+  p->scanning = true;
+  krt_do_scan(p);
+}
+
+void
+krt_sys_begin_shutdown(struct krt_proto *p, bool flush)
+{
+  nl_route_scan_free(p->sys.scan);
+  p->sys.scan = NULL;
+  p->sys.closing = true;
+  p->sys.cleanup = flush && (p->initialized || p->sys.wrote_routes);
+  p->sys.cleanup_timer = tm_new_init(p->p.pool, nl_cleanup_tick, p, 0, 0);
+  tm_start(p->sys.cleanup_timer, 0);
+}
+
 int
 krt_sys_start(struct krt_proto *p)
 {
@@ -2880,6 +4012,12 @@ krt_sys_start(struct krt_proto *p)
   if (!krt_nh_start(p, KRT_CF))
     return 0;
 
+  p->sys.closing = false;
+  p->sys.cleanup = false;
+  p->sys.wrote_routes = false;
+  p->sys.cleanup_timer = NULL;
+  init_list(&p->sys.cleanup_routes);
+
   HASH_INSERT2(nl_table_map, RTH, krt_pool, p);
   nl_open_async();
   if (p->sys.nh)
@@ -2892,6 +4030,8 @@ krt_sys_start(struct krt_proto *p)
 void
 krt_sys_shutdown(struct krt_proto *p)
 {
+  nl_route_scan_free(p->sys.scan);
+  p->sys.scan = NULL;
   krt_nh_stop(p);
   nl_update_async_bufsize();
 
@@ -2930,6 +4070,9 @@ krt_sys_postconfig(struct krt_config *cf)
 	  (other->sys.nh_first <= cf->sys.nh_last))
 	cf_error("Nexthop object ID range overlaps kernel protocol %s", pc->name);
     }
+
+  if (io_loop_running)
+    return;
 
   int err = krt_nh_check_config(cf);
   if (err == -EADDRINUSE)
@@ -3013,12 +4156,16 @@ kbr_sys_start(struct kbr_proto *p)
 
   if (old)
   {
+    if (old->closing)
+      return -1;
     log(L_ERR "%s: Bridge device %s already registered by %s",
 	p->p.name, p->bridge_dev->name, old->p.name);
     return 0;
   }
 
   HASH_INSERT2(nl_bridge_map, BRH, krt_pool, p);
+  HASH_INIT(p->fdb_hash, p->p.pool, 6);
+  init_list(&p->owned_fdb);
 
   nl_open();
   nl_open_async();
@@ -3026,10 +4173,70 @@ kbr_sys_start(struct kbr_proto *p)
   return 1;
 }
 
-void
-kbr_sys_shutdown(struct kbr_proto *p)
+static void
+nl_bridge_stop(timer *t)
 {
+  struct kbr_proto *p = t->data;
+  p->flush_retry = false;
+
+  if (p->pending_writes)
+    return;
+
+  uint count = 0;
+  btime deadline = current_time_now() + 5 MS;
+  struct nl_bridge_write *job;
+  WALK_LIST_FIRST(job, p->stop_writes)
+  {
+    if (count == 256 || current_time_now() >= deadline)
+      break;
+    rem_node(&job->job.n);
+    if (!nl_bridge_submit(job))
+    {
+      add_head(&p->stop_writes, &job->job.n);
+      tm_start(t, 50 MS);
+      return;
+    }
+    count++;
+  }
+
+  struct nl_bridge_fdb *entry;
+  WALK_LIST_FIRST(entry, p->owned_fdb)
+  {
+    if (count == 256 || current_time_now() >= deadline)
+      break;
+    job = nl_bridge_write_new(p);
+    job->message[job->len++] = entry->message;
+    if (!nl_bridge_submit(job))
+    {
+      job->len = 0;
+      nl_bridge_write_free(&job->job);
+      tm_start(t, 50 MS);
+      return;
+    }
+    HASH_REMOVE2(p->fdb_hash, BF, p->p.pool, entry);
+    rem_node(&entry->n);
+    xfree(entry);
+    count++;
+  }
+
+  if (p->pending_writes)
+    return;
+  if (!EMPTY_LIST(p->stop_writes) || !EMPTY_LIST(p->owned_fdb))
+  {
+    tm_start(t, 1 MS);
+    return;
+  }
+
   HASH_REMOVE2(nl_bridge_map, BRH, krt_pool, p);
+  proto_notify_state(&p->p, PS_DOWN);
+}
+
+void
+kbr_sys_begin_shutdown(struct kbr_proto *p)
+{
+  nl_bridge_scan_cancel(p);
+  p->stop_timer = tm_new_init(p->p.pool, nl_bridge_stop, p, 0, 0);
+  tm_start(p->stop_timer, 0);
 }
 
 #endif /* CONFIG_BRIDGE */
@@ -3045,6 +4252,7 @@ kif_sys_start(struct kif_proto *p UNUSED)
 void
 kif_sys_shutdown(struct kif_proto *p UNUSED)
 {
+  nl_iface_cancel();
 }
 
 int

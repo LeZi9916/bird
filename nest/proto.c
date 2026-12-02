@@ -8,6 +8,8 @@
 
 #undef LOCAL_DEBUG
 
+#include <stdlib.h>
+
 #include "nest/bird.h"
 #include "nest/rt-compact.h"
 #include "nest/protocol.h"
@@ -21,11 +23,22 @@
 #include "nest/iface.h"
 #include "nest/mpls.h"
 #include "nest/cli.h"
+#include "nest/bfd.h"
 #include "filter/filter.h"
 #include "filter/f-inst.h"
 
 pool *proto_pool;
 list STATIC_LIST_INIT(proto_list);
+
+struct protos_dump_cursor {
+  struct protos_dump_cursor *next;
+  node *next_proto;
+  struct proto_dump_state state;
+  void *data;
+  void (*free_data)(void *);
+};
+
+static struct protos_dump_cursor *proto_dumps;
 
 static list STATIC_LIST_INIT(protocol_list);
 struct protocol *class_to_protocol[PROTOCOL__MAX];
@@ -200,15 +213,58 @@ proto_add_channel(struct proto *p, struct channel_config *cf)
 }
 
 void
-proto_remove_channel(struct proto *p UNUSED, struct channel *c)
+proto_remove_channel(struct proto *p, struct channel *c)
 {
   ASSERT(c->channel_state == CS_DOWN);
 
   CD(c, "Removed", c->name);
 
   rt_unlock_table(c->table);
+  for (struct proto_dump_state *state = p->dumps; state; state = state->next)
+    if (state->channel == &c->n)
+      state->channel = c->n.next;
   rem_node(&c->n);
   mb_free(c);
+}
+
+void
+proto_dump_start(struct proto_dump_state *state, struct proto *p)
+{
+  state->proto = p;
+  state->channel = HEAD(p->channels);
+  state->next = p->dumps;
+  p->dumps = state;
+}
+
+void
+proto_dump_end(struct proto_dump_state *state)
+{
+  if (!state->proto)
+    return;
+
+  struct proto_dump_state **p = &state->proto->dumps;
+  while (*p != state)
+    p = &(*p)->next;
+  *p = state->next;
+  state->proto = NULL;
+}
+
+void
+proto_dump_remove(struct proto *p, const void *object)
+{
+  for (struct proto_dump_state *state = p->dumps; state; state = state->next)
+    CALL(state->remove, state, object);
+}
+
+static void
+proto_dump_cancel(struct proto *p)
+{
+  while (p->dumps)
+  {
+    struct proto_dump_state *state = p->dumps;
+    CALL(state->cancel, state);
+    proto_dump_end(state);
+  }
 }
 
 
@@ -1306,7 +1362,6 @@ protos_preconfig(struct config *c)
   WALK_LIST(p, protocol_list)
   {
     DBG(" %s", p->name);
-    p->name_counter = 0;
     if (p->preconfig)
       p->preconfig(p, c);
   }
@@ -1334,6 +1389,8 @@ proto_reconfigure(struct proto *p, struct proto_config *oc, struct proto_config 
   reconfigure_type = type;
 
   /* Execute protocol specific reconfigure hook */
+  if (p->dumps)
+    proto_dump_cancel(p);
   if (!p->proto->reconfigure || !p->proto->reconfigure(p, nc))
     return 0;
 
@@ -1513,7 +1570,12 @@ proto_rethink_goal(struct proto *p)
     DBG("%s has shut down for reconfiguration\n", p->name);
     p->cf->proto = NULL;
     config_del_obstacle(p->cf->global);
+    if (p->dumps)
+      proto_dump_cancel(p);
     proto_remove_channels(p);
+    for (struct protos_dump_cursor *dump = proto_dumps; dump; dump = dump->next)
+      if (dump->next_proto == &p->n)
+	dump->next_proto = p->n.next;
     rem_node(&p->n);
     rfree(p->event);
     mb_free(p->message);
@@ -1548,6 +1610,8 @@ proto_rethink_goal(struct proto *p)
       /* Going down */
       DBG("Kicking %s down\n", p->name);
       PD(p, "Shutting down");
+      if (p->dumps)
+	proto_dump_cancel(p);
       proto_notify_state(p, (q->shutdown ? q->shutdown(p) : PS_DOWN));
     }
   }
@@ -1735,6 +1799,37 @@ channel_graceful_restart_unlock(struct channel *c)
 
 
 
+static void
+protos_dump_cancel(struct proto_dump_state *state)
+{
+  struct protos_dump_cursor *cursor = SKIP_BACK(struct protos_dump_cursor, state, state);
+  CALL(cursor->free_data, cursor->data);
+  cursor->data = NULL;
+  cursor->free_data = NULL;
+}
+
+static void
+protos_dump_remove(struct proto_dump_state *state, const void *object)
+{
+  struct protos_dump_cursor *cursor = SKIP_BACK(struct protos_dump_cursor, state, state);
+  if (cursor->data)
+    CALL(state->proto->proto->dump_remove, cursor->data, object);
+}
+
+static void
+protos_dump_free(void *data)
+{
+  struct protos_dump_cursor *cursor = data;
+  protos_dump_cancel(&cursor->state);
+  proto_dump_end(&cursor->state);
+
+  struct protos_dump_cursor **p = &proto_dumps;
+  while (*p != cursor)
+    p = &(*p)->next;
+  *p = cursor->next;
+  xfree(cursor);
+}
+
 /**
  * protos_dump_all - dump status of all protocols
  *
@@ -1747,16 +1842,41 @@ channel_graceful_restart_unlock(struct channel *c)
 void
 protos_dump_all(struct dump_request *dreq)
 {
-  RDUMP("Protocols:\n");
-
-  struct proto *p;
-  WALK_LIST(p, proto_list)
+  struct protos_dump_cursor *cursor = dreq->cursor;
+  if (!cursor)
   {
-    RDUMP("  protocol %s state %s\n", p->name, p_states[p->proto_state]);
+    RDUMP("Protocols:\n");
+    cursor = dreq->cursor = xmalloc(sizeof(*cursor));
+    *cursor = (struct protos_dump_cursor) {
+      .next = proto_dumps,
+      .next_proto = HEAD(proto_list),
+      .state = { .cancel = protos_dump_cancel, .remove = protos_dump_remove },
+    };
+    dreq->free_cursor = protos_dump_free;
+    proto_dumps = cursor;
+  }
 
-    struct channel *c;
-    WALK_LIST(c, p->channels)
+  while (cursor->state.proto || NODE_VALID(cursor->next_proto))
+  {
+    if (!cursor->state.proto)
     {
+      if (dump_yield(dreq, current_time_now()))
+	return;
+
+      node *n = cursor->next_proto;
+      cursor->next_proto = n->next;
+      struct proto *p = SKIP_BACK(struct proto, n, n);
+      proto_dump_start(&cursor->state, p);
+      RDUMP("  protocol %s state %s\n", p->name, p_states[p->proto_state]);
+    }
+
+    while (NODE_VALID(cursor->state.channel))
+    {
+      if (dump_yield(dreq, current_time_now()))
+	return;
+
+      struct channel *c = SKIP_BACK(struct channel, n, cursor->state.channel);
+      cursor->state.channel = c->n.next;
       RDUMP("\tTABLE %s\n", c->table->name);
       if (c->in_filter)
 	RDUMP("\tInput filter: %s\n", filter_name(c->in_filter));
@@ -1764,9 +1884,27 @@ protos_dump_all(struct dump_request *dreq)
 	RDUMP("\tOutput filter: %s\n", filter_name(c->out_filter));
     }
 
+    struct proto *p = cursor->state.proto;
     if (p->proto->dump && (p->proto_state != PS_DOWN))
+    {
+      dreq->cursor = cursor->data;
+      dreq->free_cursor = cursor->free_data;
       p->proto->dump(p, dreq);
+      cursor->data = dreq->cursor;
+      cursor->free_data = dreq->free_cursor;
+      dreq->cursor = cursor;
+      dreq->free_cursor = protos_dump_free;
+      if (dreq->paused || dreq->error)
+	return;
+    }
+
+    protos_dump_cancel(&cursor->state);
+    proto_dump_end(&cursor->state);
   }
+
+  protos_dump_free(cursor);
+  dreq->cursor = NULL;
+  dreq->free_cursor = NULL;
 }
 
 /**
@@ -2016,6 +2154,8 @@ proto_do_down(struct proto *p)
 {
   p->down_code = 0;
   neigh_prune();
+  if (p->dumps)
+    proto_dump_cancel(p);
   rfree(p->pool);
   p->pool = NULL;
 
@@ -2328,6 +2468,10 @@ proto_cmd_debug(struct proto *p, uintptr_t mask, int cnt UNUSED)
 {
   p->debug = mask;
 
+#ifdef CONFIG_BFD
+  if (p->proto == &proto_bfd)
+    bfd_update_debug(p);
+#endif
 #ifdef CONFIG_PIPE
   if (p->proto == &proto_pipe)
     pipe_update_debug(p);

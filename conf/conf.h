@@ -29,6 +29,7 @@ struct config {
   TLIST_STRUCT_DEF(cli_config, struct cli_config) cli; /* Configured CLI sockets */
 
   int mrtdump_file;			/* Configured MRTDump file (sysdep, fd in unix) */
+  const char *mrtdump_path;		/* Output path awaiting runtime preflight */
   const char *syslog_name;		/* Name used for syslog (NULL -> no syslog) */
   struct rtable_config *def_tables[NET_MAX]; /* Default routing tables for each network */
   struct iface_patt *router_id_from;	/* Configured list of router ID iface patterns */
@@ -67,6 +68,7 @@ struct config {
 
 /* Please don't use these variables in protocols. Use proto_config->global instead. */
 extern struct config *config;		/* Currently active configuration */
+extern u64 config_generation;
 extern struct config *new_config;	/* Configuration being parsed */
 
 struct config *config_alloc(const char *name);
@@ -195,6 +197,8 @@ struct include_file_stack {
   int chno;				/* Current char num (on current line) */
   int toklen;				/* Current token length */
   int depth;				/* Include depth, 0 = cannot include */
+  size_t input_pos;
+  const struct cf_source *source;
 
   struct include_file_stack *prev;	/* Previous record in stack */
   struct include_file_stack *up;	/* Parent (who included this file) */
@@ -202,9 +206,36 @@ struct include_file_stack {
 
 extern struct include_file_stack *ifs;
 
-int cf_lex(void);
-void cf_lex_init(int is_cli, struct config *c);
-void cf_lex_unwind(void);
+struct cf_source {
+  struct cf_source *next;
+  const char *name;
+  const byte *data;
+  size_t len;
+};
+
+enum { CF_LEX_INCLUDE = -2, CF_LEX_YIELD = -3 };
+struct cf_lexer;
+struct cf_grammar;
+struct cf_parse_context;
+
+struct cf_lexer *cf_lex_create(int is_cli, struct config *c, const struct cf_source *source);
+void cf_lex_activate(struct cf_lexer *lexer, btime deadline);
+void cf_lex_suspend(struct cf_lexer *lexer);
+union YYSTYPE;
+int cf_lex_next(struct cf_lexer *lexer, union YYSTYPE *value);
+void cf_lex_free(struct cf_lexer *lexer);
+const char *cf_lex_include_path(struct cf_lexer *lexer, bool *wildcard);
+void cf_lex_include_ready(struct cf_lexer *lexer, const struct cf_source *files, const char *error);
+struct cf_grammar *cf_grammar_new(void);
+void cf_grammar_activate(struct cf_grammar *grammar);
+void cf_parser_error(const char *msg);
+
+struct cf_parse_context *config_parse_context(struct config *c, const struct cf_source *source);
+enum cf_parse_result { CF_PARSE_ERROR, CF_PARSE_OK, CF_PARSE_YIELD, CF_PARSE_INCLUDE };
+enum cf_parse_result config_parse_step(struct cf_parse_context *ctx);
+const char *config_include_path(struct cf_parse_context *ctx, bool *wildcard);
+void config_include_ready(struct cf_parse_context *ctx, const struct cf_source *files, const char *error);
+void config_parse_release(struct cf_parse_context *ctx);
 
 struct symbol *cf_find_symbol_scope(const struct sym_scope *scope, const byte *c);
 static inline struct symbol *cf_find_symbol_cfg(const struct config *cfg, const byte *c)
@@ -265,7 +296,6 @@ char *cf_symbol_class_name(struct symbol *sym);
 /* Parser */
 
 extern char *cf_text;
-int cf_parse(void);
 
 /* Sysdep hooks */
 

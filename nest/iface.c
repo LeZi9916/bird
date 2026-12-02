@@ -37,6 +37,7 @@
 static pool *if_pool;
 
 list iface_list;
+static struct dump_list_cursor *iface_dumps;
 
 ps_queue vlan_requests;
 
@@ -65,10 +66,9 @@ ifa_dump(struct dump_request *dreq, struct ifa *a)
  * This function dumps all information associated with a given
  * network interface to the debug output.
  */
-void
-if_dump(struct dump_request *dreq, struct iface *i)
+static void
+if_dump_header(struct dump_request *dreq, struct iface *i)
 {
-  struct ifa *a;
 
   RDUMP("IF%d: %s", i->index, i->name);
   if (i->flags & IF_SHUTDOWN)
@@ -92,6 +92,13 @@ if_dump(struct dump_request *dreq, struct iface *i)
   if (i->flags & IF_TMP_DOWN)
     RDUMP(" TDOWN");
   RDUMP(" MTU=%d\n", i->mtu);
+}
+
+void
+if_dump(struct dump_request *dreq, struct iface *i)
+{
+  struct ifa *a;
+  if_dump_header(dreq, i);
   WALK_LIST(a, i->addrs)
     {
       ifa_dump(dreq, a);
@@ -109,11 +116,35 @@ if_dump(struct dump_request *dreq, struct iface *i)
 void
 if_dump_all(struct dump_request *dreq)
 {
-  struct iface *i;
+  struct dump_list_cursor *cursor = dreq->cursor;
+  if (!cursor)
+  {
+    RDUMP("Known network interfaces:\n");
+    cursor = dump_list_start(dreq, &iface_dumps, &iface_list);
+  }
 
-  RDUMP("Known network interfaces:\n");
-  WALK_LIST(i, iface_list)
-    if_dump(dreq, i);
+  for (;;)
+  {
+    while (cursor->child && NODE_VALID(cursor->child))
+    {
+      if (dump_yield(dreq, current_time_now()))
+        return;
+      struct ifa *a = SKIP_BACK(struct ifa, n, cursor->child);
+      cursor->child = cursor->child->next;
+      ifa_dump(dreq, a);
+    }
+
+    cursor->item = dump_list_next(dreq, cursor);
+    if (!cursor->item)
+      break;
+    struct iface *i = SKIP_BACK(struct iface, n, cursor->item);
+    if_dump_header(dreq, i);
+    cursor->child = HEAD(i->addrs);
+  }
+
+  if (dreq->paused)
+    return;
+  dump_list_end(dreq);
   RDUMP("Router ID: %08x\n", config->router_id);
 }
 
@@ -322,6 +353,8 @@ if_update(struct iface *new)
 	  {
 	    DBG("Interface %s changed too much -- forcing down/up transition\n", i->name);
 	    if_change_flags(i, i->flags | IF_TMP_DOWN);
+	    if (iface_dumps)
+	      dump_list_removed(iface_dumps, &i->n);
 	    rem_node(&i->n);
 	    new->addr4 = i->addr4;
 	    new->addr6 = i->addr6;
@@ -645,6 +678,8 @@ ifa_delete(struct ifa *a)
   WALK_LIST(b, i->addrs)
     if (ifa_same(b, a))
       {
+	if (iface_dumps)
+	  dump_list_removed(iface_dumps, &b->n);
 	rem_node(&b->n);
 
 	if (b->flags & IA_PRIMARY)

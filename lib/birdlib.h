@@ -283,12 +283,27 @@ static inline u32 u64_hash(u64 v)
 /* Dumping */
 struct dump_request {
   u64 size;
-  btime begin;
-  uint indent, offset;
+  btime begin, deadline;
+  uint indent, remaining, phase;
+  int error;
+  bool paused;
+  void *cursor;
+  void (*free_cursor)(void *);
   void (*write)(struct dump_request *, const char *fmt, ...);
-  void (*report)(struct dump_request *, int state, const char *fmt, ...);
 };
 
 #define RDUMP(...)  dreq->write(dreq, __VA_ARGS__)
+
+static inline bool
+dump_yield(struct dump_request *dreq, btime now)
+{
+  if (!dreq->deadline)
+    return false;
+
+  dreq->paused = !dreq->remaining || (now >= dreq->deadline);
+  if (!dreq->paused)
+    dreq->remaining--;
+  return dreq->paused;
+}
 
 #endif

@@ -1126,6 +1126,9 @@ rpki_fire_tx(struct rpki_cache *cache)
   sock *sk = cache->tr_sock->sk;
 
   uint bytes_to_send = sk->tpos - sk->tbuf;
+  if (!bytes_to_send)
+    return 0;
+
   DBG("Sending %u bytes", bytes_to_send);
   return sk_send(sk, bytes_to_send);
 }

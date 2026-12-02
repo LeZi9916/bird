@@ -10,6 +10,7 @@
 #define _BIRD_KRT_SYS_H_
 
 struct birdsock;
+#define KRT_ASYNC_SHUTDOWN 1
 
 /* Kernel interfaces */
 
@@ -17,6 +18,7 @@ struct kif_params {
 };
 
 struct kif_state {
+  struct krt_bsd_scan *scan;
 };
 
 
@@ -41,6 +43,10 @@ struct krt_params {
 
 struct krt_state {
   struct birdsock *sk;
+  struct krt_bsd_scan *scan;
+  timer *cleanup_timer;
+  u64 route_generation;
+  bool closing, cleanup, wrote_routes;
 };
 
 
@@ -49,6 +55,8 @@ static inline void krt_sys_init(struct krt_proto *p UNUSED) { }
 static inline void krt_sys_postconfig(struct krt_config *x UNUSED) { }
 
 static inline int krt_sys_get_attr(const eattr *a UNUSED, byte *buf UNUSED, int buflen UNUSED) { return GA_UNKNOWN; }
+
+void krt_sys_begin_shutdown(struct krt_proto *, bool);
 
 
 #endif

@@ -220,8 +220,7 @@ rt_compact_view(rtable *tab, u32 prefix, u32 id, struct rt_compact_view *view)
 void
 rt_compact_iter_start(rtable *tab, struct rt_compact_iter *it)
 {
-  it->prefix = 1;
-  it->route = 0;
+  *it = (struct rt_compact_iter) { .prefix = 1 };
   add_tail(&tab->compact->readers, &it->n);
 }
 

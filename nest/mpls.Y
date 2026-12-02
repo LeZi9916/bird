@@ -13,8 +13,8 @@ CF_HDR
 
 CF_DEFINES
 
-static struct mpls_domain_config *this_mpls_domain;
-static struct mpls_range_config *this_mpls_range;
+CF_LOCAL(struct mpls_domain_config *, this_mpls_domain)
+CF_LOCAL(struct mpls_range_config *, this_mpls_range)
 
 #define MPLS_CC ((struct mpls_channel_config *) this_channel)
 

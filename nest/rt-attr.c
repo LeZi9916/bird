@@ -44,6 +44,7 @@
  * Routing tables always contain only cached &rta's.
  */
 
+#include <errno.h>
 #include "nest/bird.h"
 #include "nest/route.h"
 #include "nest/protocol.h"
@@ -1453,6 +1454,7 @@ static uint rta_cache_size = 32;
 static uint rta_cache_limit;
 static uint rta_cache_mask;
 static rta **rta_hash_table;
+static u64 rta_cache_generation;
 
 static void
 rta_alloc_hash(void)
@@ -1533,6 +1535,7 @@ rta_rehash(uint size)
   rta **oht = rta_hash_table;
 
   rta_cache_size = size;
+  rta_cache_generation++;
   DBG("Rehashing rta cache from %d to %d entries.\n", ohs, rta_cache_size);
   rta_alloc_hash();
   for(h=0; h<ohs; h++)
@@ -1665,6 +1668,63 @@ rta_dump(struct dump_request *dreq, rta *a)
     }
 }
 
+struct rta_dump_cursor {
+  uint bucket;
+  u64 generation;
+  rta *next;
+};
+
+static void
+rta_dump_cursor_free(void *data)
+{
+  struct rta_dump_cursor *cursor = data;
+  rta_free(cursor->next);
+  mb_free(cursor);
+}
+
+static void
+rta_dump_cache_step(struct dump_request *dreq)
+{
+  struct rta_dump_cursor *cursor = dreq->cursor;
+  if (!cursor)
+  {
+    cursor = dreq->cursor = mb_allocz(&root_pool, sizeof(*cursor));
+    dreq->free_cursor = rta_dump_cursor_free;
+    cursor->generation = rta_cache_generation;
+    RDUMP("Route attribute cache (%d entries, rehash at %d):\n", rta_cache_count, rta_cache_limit);
+  }
+
+  while (cursor->generation == rta_cache_generation &&
+         (cursor->next || cursor->bucket < rta_cache_size))
+  {
+    if (dump_yield(dreq, current_time_now()))
+      return;
+
+    rta *a = cursor->next;
+    if (!a)
+    {
+      a = rta_hash_table[cursor->bucket++];
+      if (a)
+        cursor->next = rta_clone(a);
+      continue;
+    }
+
+    RDUMP("%p ", a);
+    rta_dump(dreq, a);
+    RDUMP("\n");
+    cursor->next = a->next ? rta_clone(a->next) : NULL;
+    rta_free(a);
+  }
+
+  if (cursor->generation != rta_cache_generation)
+    dreq->error = ESTALE;
+  else
+    RDUMP("\n");
+  rta_dump_cursor_free(cursor);
+  dreq->cursor = NULL;
+  dreq->free_cursor = NULL;
+}
+
 /**
  * rta_dump_all - dump attribute cache
  *
@@ -1674,6 +1734,12 @@ rta_dump(struct dump_request *dreq, rta *a)
 void
 rta_dump_all(struct dump_request *dreq)
 {
+  if (dreq->deadline)
+  {
+    rta_dump_cache_step(dreq);
+    return;
+  }
+
   rta *a;
   uint h;
 

@@ -119,6 +119,8 @@ ospf_neigh_down(struct ospf_neighbor *n)
 
   s_get(&(n->dbsi));
   release_lsrtl(p, n);
+  if (p->p.dumps)
+    proto_dump_remove(&p->p, NODE_IN(ifa->neigh_list, n));
   LIST_REMOVE(ifa->neigh_list, n);
   rfree(n->pool);
 

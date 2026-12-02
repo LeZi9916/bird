@@ -240,7 +240,7 @@ FID_NEW_METHOD()m4_dnl
   args = NULL; /* The rest is the line itself */
 FID_METHOD_CALL()    , arg$1
 FID_DUMP_BODY()m4_dnl
-f_dump_line(dreq, item->fl$1, indent + 1);
+f_dump_line_start(stack, item->fl$1, indent + 1);
 FID_LINEARIZE_BODY()m4_dnl
 item->fl$1 = f_linearize(whati->f$1, $2);
 FID_SAME_BODY()m4_dnl
@@ -434,12 +434,12 @@ m4_undivert(113)
 ]])m4_dnl
 
 FID_DUMP_CALLER()m4_dnl			 Case in another big switch used in instruction dumping
-case INST_NAME(): f_dump_line_item_]]INST_NAME()[[(dreq, item, indent + 1); break;
+case INST_NAME(): f_dump_line_item_]]INST_NAME()[[(dreq, stack, item, indent + 1); break;
 
 FID_DUMP()m4_dnl			 The dumper itself
 m4_ifdef([[FID_DUMP_BODY_EXISTS]],
-[[static inline void f_dump_line_item_]]INST_NAME()[[(struct dump_request *dreq, const struct f_line_item *item_, const int indent)]],
-[[static inline void f_dump_line_item_]]INST_NAME()[[(struct dump_request *dreq UNUSED, const struct f_line_item *item UNUSED, const int indent UNUSED)]])
+[[static inline void f_dump_line_item_]]INST_NAME()[[(struct dump_request *dreq UNUSED, struct f_dump_stack *stack UNUSED, const struct f_line_item *item_, uint indent)]],
+[[static inline void f_dump_line_item_]]INST_NAME()[[(struct dump_request *dreq UNUSED, struct f_dump_stack *stack UNUSED, const struct f_line_item *item UNUSED, uint indent UNUSED)]])
 m4_undefine([[FID_DUMP_BODY_EXISTS]])
 {
 #define item (&(item_->i_]]INST_NAME()[[))
@@ -538,6 +538,7 @@ FID_WR_DIRECT(C)
 #endif
 
 #include "nest/bird.h"
+#include "lib/timer.h"
 #include "filter/filter.h"
 #include "filter/f-inst.h"
 
@@ -671,27 +672,75 @@ FID_WR_PUT(13)
 }
 
 /* Line dumpers */
-#define INDENT (((const char *) f_dump_line_indent_str) + sizeof(f_dump_line_indent_str) - (indent) - 1)
+#define INDENT (f_dump_line_indent_str + sizeof(f_dump_line_indent_str) - MIN(indent, sizeof(f_dump_line_indent_str) - 1) - 1)
 static const char f_dump_line_indent_str[] = "                                ";
+
+struct f_dump_frame {
+  const struct f_line *line;
+  uint pos, indent;
+  bool started;
+};
+
+void
+f_dump_line_start(struct f_dump_stack *stack, const struct f_line *line, uint indent)
+{
+  if (stack->count == stack->size)
+  {
+    stack->size = stack->size ? stack->size * 2 : 16;
+    stack->frames = xrealloc(stack->frames, stack->size * sizeof(*stack->frames));
+  }
+  stack->frames[stack->count++] = (struct f_dump_frame) { .line = line, .indent = indent };
+}
 
 FID_WR_PUT(6)
 
-void f_dump_line(struct dump_request *dreq, const struct f_line *dest, uint indent)
+void
+f_dump_line_step(struct dump_request *dreq, struct f_dump_stack *stack)
 {
-  if (!dest) {
-    RDUMP("%sNo filter line (NULL)\n", INDENT);
-    return;
-  }
-  RDUMP("%sFilter line %p (len=%u)\n", INDENT, dest, dest->len);
-  for (uint i=0; i<dest->len; i++) {
-    const struct f_line_item *item = &dest->items[i];
+  while (stack->count)
+  {
+    if (dump_yield(dreq, current_time_now()))
+      return;
+
+    struct f_dump_frame *frame = &stack->frames[stack->count - 1];
+    const struct f_line *line = frame->line;
+    uint indent = frame->indent;
+
+    if (!line)
+    {
+      RDUMP("%sNo filter line (NULL)\n", INDENT);
+      stack->count--;
+      continue;
+    }
+    if (!frame->started)
+    {
+      RDUMP("%sFilter line %p (len=%u)\n", INDENT, line, line->len);
+      frame->started = true;
+      continue;
+    }
+    if (frame->pos == line->len)
+    {
+      RDUMP("%sFilter line %p dump done\n", INDENT, line);
+      stack->count--;
+      continue;
+    }
+
+    const struct f_line_item *item = &line->items[frame->pos++];
     RDUMP("%sInstruction %s at line %u\n", INDENT, f_instruction_name_(item->fi_code), item->lineno);
+    uint first_child = stack->count;
     switch (item->fi_code) {
 FID_WR_PUT(7)
-      default: bug("Unknown instruction %x in f_dump_line", item->fi_code);
+      default: bug("Unknown instruction %x in f_dump_line_step", item->fi_code);
+    }
+
+    /* The generated dumpers push children in source order. Traverse them in that order. */
+    for (uint i = first_child, j = stack->count - 1; i < j; i++, j--)
+    {
+      struct f_dump_frame tmp = stack->frames[i];
+      stack->frames[i] = stack->frames[j];
+      stack->frames[j] = tmp;
     }
   }
-  RDUMP("%sFilter line %p dump done\n", INDENT, dest);
 }
 
 /* Linearize */

@@ -253,6 +253,7 @@ if test "$bird_bison_synclines" = yes && test "$enable_debug_generated" = no; th
 fi
 
 if test "$bird_bison_enhanced_error" = yes; then
+  M4FLAGS="$M4FLAGS -DBIRD_BISON3"
   BISONFLAGS="$BISONFLAGS -Dparse.lac=full -Dparse.error=verbose"
 fi
 

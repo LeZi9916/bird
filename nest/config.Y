@@ -18,16 +18,17 @@ CF_HDR
 
 CF_DEFINES
 
-static struct rtable_config *this_table;
-static struct proto_config *this_proto;
-static struct channel_config *this_channel;
-static struct iface_patt *this_ipatt;
-static struct iface_patt_node *this_ipn;
+CF_LOCAL(struct rtable_config *, this_table)
+CF_LOCAL(struct proto_config *, this_proto)
+CF_LOCAL(struct channel_config *, this_channel)
+CF_LOCAL(struct iface_patt *, this_ipatt)
+CF_LOCAL(struct iface_patt_node *, this_ipn)
 /* static struct roa_table_config *this_roa_table; */
-static list *this_p_list;
-static struct password_item *this_p_item;
-static int password_id;
-static struct bfd_options *this_bfd_opts;
+CF_LOCAL(list *, this_p_list)
+CF_LOCAL(struct password_item *, this_p_item)
+CF_LOCAL(int, password_id)
+CF_LOCAL(struct bfd_options *, this_bfd_opts)
+CF_LOCAL(int, proto_name_counters, [[[PROTOCOL__MAX]]])
 
 static void
 iface_patt_check(void)
@@ -257,7 +258,7 @@ proto_start:
 
 proto_name:
    /* EMPTY */ {
-     struct symbol *s = cf_default_name(new_config, this_proto->protocol->template, &this_proto->protocol->name_counter);
+     struct symbol *s = cf_default_name(new_config, this_proto->protocol->template, &proto_name_counters[this_proto->protocol->class]);
      s->class = this_proto->class;
      s->proto = this_proto;
      this_proto->name = s->name;
@@ -269,7 +270,7 @@ proto_name:
  | FROM CF_SYM_KNOWN {
      if (($2->class != SYM_TEMPLATE) && ($2->class != SYM_PROTO)) cf_error("Template or protocol name expected");
 
-     struct symbol *s = cf_default_name(new_config, this_proto->protocol->template, &this_proto->protocol->name_counter);
+     struct symbol *s = cf_default_name(new_config, this_proto->protocol->template, &proto_name_counters[this_proto->protocol->class]);
      s->class = this_proto->class;
      s->proto = this_proto;
      this_proto->name = s->name;

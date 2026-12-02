@@ -14,8 +14,8 @@ CF_HDR
 
 CF_DEFINES
 
-static struct evpn_encap_config *this_evpn_encap;
-static struct evpn_vlan_config *this_evpn_vlan;
+CF_LOCAL(struct evpn_encap_config *, this_evpn_encap)
+CF_LOCAL(struct evpn_vlan_config *, this_evpn_vlan)
 
 #define EVPN_CFG ((struct evpn_config *) this_proto)
 

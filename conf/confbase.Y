@@ -28,6 +28,10 @@ CF_HDR
 
 CF_DEFINES
 
+/* Let Bison release its error-message buffer before returning an error. */
+#undef yyerror
+#define yyerror cf_parser_error
+
 static void
 check_u16(uint val)
 {
@@ -78,6 +82,9 @@ cf_assert_type(const struct f_val val, enum f_type type)
 
 
 CF_DECLS
+
+%define api.pure
+m4_ifdef([[BIRD_BISON3]], [[%define api.push-pull push]], [[%define api.push_pull "push"]])
 
 %union {
   uint i;
@@ -207,8 +214,8 @@ CF_GRAMMAR
 
 /* Basic config file structure */
 
-config: conf_entries END { return 0; }
- | CLI_MARKER cli_cmd { return 0; }
+config: conf_entries END { YYACCEPT; }
+ | CLI_MARKER cli_cmd { YYACCEPT; }
  ;
 
 conf_entries:
