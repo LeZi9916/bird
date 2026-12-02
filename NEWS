@@ -1,3 +1,22 @@
+Version 2.20.101 (2026-12-02)
+  o Nest: Share immutable BGP community and IPv6 next-hop values
+  o Nest: Share normalized BGP attributes and policy deltas
+  o Nest: Allocate small cached attributes from size-class slabs
+  o Nest: Scale compact route lookups to full tables
+  o BGP: Store unicast Adj-RIB-In in compact pages
+  o BGP: Pace unicast exports without resetting slow peers
+  o BGP: Reclaim sparse export pacing bitmap pages
+  o BGP: Cache well-known community flags for export checks
+  o KRT: Share Linux IPv6 gateway nexthop objects
+  o Unix: Keep hostname resolution off the main event loop
+  o Keep blocking I/O off the BIRD main event loop
+  o Lib: Type-safe lists and slabs, stricter type checking macros
+  o Filter: Fix parser state, function body storage and trie bit access
+  o RPKI: Fix ASPA refresh and parsing of malformed PDUs
+  o BGP/RIP/RAdv/OSPF/BMP: Various fixes
+  o Build: Add options for sanitized builds
+  o CI: Test and packaging improvements
+
 Version 2.20.0 (2026-10-12)
   o BGP: Allow ignoring OTC
   o BGP: EVPN ESI attribute support
