@@ -2909,9 +2909,11 @@ void
 krt_do_scan(struct krt_proto *p)
 {
   struct nl_route_dump *dump = xmalloc(sizeof(*dump));
-  dump->nl = (struct nl_sock) { .fd = -1, .dump = true, .rx_buffer = dump->rx };
-  dump->af = p && nl_strict_scans ? p->af : AF_UNSPEC;
-  dump->table = p && nl_strict_scans ? krt_table_id(p) : 0;
+  *dump = (struct nl_route_dump) {
+    .nl = { .fd = -1, .dump = true, .rx_buffer = dump->rx },
+    .af = p && nl_strict_scans ? p->af : AF_UNSPEC,
+    .table = p && nl_strict_scans ? krt_table_id(p) : 0,
+  };
 
   struct nl_route_scan *scan = xmalloc(sizeof(*scan));
   *scan = (struct nl_route_scan) {
