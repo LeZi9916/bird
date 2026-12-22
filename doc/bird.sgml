@@ -1402,6 +1402,21 @@ This argument can be omitted if there exists only a single instance.
 	specified.
 
 	<!-- TODO: Move these protocol-specific remote control commands to the protocol sections -->
+	<tag><label id="cli-show-bgp-damping">show bgp damping <m/name/ [all | <m/prefix/ [path <m/id/]]</tag>
+	Show <ref id="bgp-damping" name="route flap damping"> records for a BGP
+	neighbor. Each line gives the channel, prefix, received ADD-PATH ID
+	(zero for ordinary routes), current penalty and time in seconds until
+	reuse or history expiration. A record can outlive a withdrawn path.
+	Use <cf/show route import table/ to check the latest announcement.
+	The optional prefix matches exactly.
+
+	<tag><label id="cli-clear-bgp-damping">clear bgp damping <m/name/ (all | <m/prefix/ [path <m/id/])</tag>
+	Forget the penalty for one received path, all paths of an exact prefix,
+	or all damping records of the named neighbor. BIRD immediately
+	re-evaluates any held announcement under the current import policy.
+	Withdrawn paths remain absent. This command requires an unrestricted
+	control connection.
+
 	<tag><label id="cli-show-ospf-iface">show ospf interface [<m/name/] ["<m/interface/"]</tag>
 	Show detailed information about OSPF interfaces.
 
@@ -2988,6 +3003,7 @@ avoid routing loops.
 <item> <rfc id="4271"> &ndash; Border Gateway Protocol 4 (BGP)
 <item> <rfc id="1997"> &ndash; BGP Communities Attribute
 <item> <rfc id="2385"> &ndash; Protection of BGP Sessions via TCP MD5 Signature
+<item> <rfc id="2439"> &ndash; BGP Route Flap Damping
 <item> <rfc id="2545"> &ndash; Use of BGP Multiprotocol Extensions for IPv6
 <item> <rfc id="2918"> &ndash; Route Refresh Capability
 <item> <rfc id="3107"> &ndash; Carrying Label Information in BGP
@@ -3009,6 +3025,7 @@ avoid routing loops.
 <item> <rfc id="6286"> &ndash; AS-Wide Unique BGP Identifier
 <item> <rfc id="6608"> &ndash; Subcodes for BGP Finite State Machine Error
 <item> <rfc id="6793"> &ndash; BGP Support for 4-Octet AS Numbers
+<item> <rfc id="7196"> &ndash; Making Route Flap Damping Usable
 <item> <rfc id="7311"> &ndash; Accumulated IGP Metric Attribute for BGP
 <item> <rfc id="7313"> &ndash; Enhanced Route Refresh Capability for BGP
 <item> <rfc id="7606"> &ndash; Revised Error Handling for BGP UPDATE Messages
@@ -3076,7 +3093,8 @@ protocol bgp [<name>] {
 		link local next hop format native|single|double;
 		gateway direct|recursive;
 		igp table <name>;
-		import table <switch>;
+		import table <switch>|compact;
+		damping <switch>|{ <damping-options> };
 		export table <switch>;
 		export pacing <switch>;
 		secondary <switch>;
@@ -3970,7 +3988,9 @@ allowed in dynamic BGP instances (those configured with <cf/neighbor range/).
 	accepted ones are stored in the master table, and the rest is forgotten.
 	Enabling <cf/import table/ allows to store unprocessed routes, which can
 	be examined later by <cf/show route/, and can be used to reconfigure
-	import filters without full route refresh. Default: off.
+	import filters without full route refresh. The default is off unless
+	<ref id="bgp-damping" name="route flap damping"> is enabled, in which
+	case BIRD uses a compact import table.
 
 	The <cf/compact/ form uses a smaller pre-policy store for IPv4 and
 	IPv6 unicast, including received ADD-PATH routes. It shares prefix
@@ -3985,6 +4005,12 @@ allowed in dynamic BGP instances (those configured with <cf/neighbor range/).
 	the same reason, it also breaks re-evaluation of flowspec routes with
 	<ref id="bgp-validate" name="flowspec validation"> option enabled on
 	flowspec channels.
+
+	<tag><label id="bgp-damping-option">damping <m/switch/ | { <m/damping-options/ }</tag>
+	Enable <ref id="bgp-damping" name="route flap damping"> on an IPv4 or
+	IPv6 unicast channel of an external BGP neighbor outside the local
+	confederation. A block enables damping and overrides the specified
+	parameters. The default is off.
 
 	<tag><label id="bgp-export-table">export table <m/switch/</tag>
 	A BGP export table contains all routes sent to given BGP neighbor, after
@@ -4158,6 +4184,110 @@ allowed in dynamic BGP instances (those configured with <cf/neighbor range/).
 	option.
 </descrip>
 
+<sect1>Route flap damping
+<label id="bgp-damping">
+
+<p>Route flap damping (<rfc id="2439">) temporarily excludes unstable paths
+from route selection. A stable alternative from another neighbor or another
+received ADD-PATH ID can still win. If there is no alternative, suppression
+can delay restoration of reachability. Start with <cf/monitor on/ to observe
+the effect on a peer before enforcing it. The default suppression threshold
+follows the conservative recommendation in <rfc id="7196">.
+
+<code>
+protocol bgp transit1 {
+	local as 64500;
+	neighbor 192.0.2.1 as 64501;
+	ipv4 {
+		import where net = 198.51.100.0/24;
+		export none;
+		damping { monitor on; };
+	};
+}
+</code>
+
+<p>BIRD accounts for changes before import filtering. Each channel tracks
+penalties independently for each prefix and received path ID. A withdrawal
+always removes the path immediately. Replacing an announcement with different
+BGP attributes also adds a penalty. Initial announcements, re-announcements
+after withdrawal, duplicate updates and local policy reloads add no penalty.
+
+<p>The penalty falls exponentially. Once it reaches the suppression threshold,
+the path remains suppressed until the penalty decays to the reuse threshold.
+The <ref id="bgp-import-table" name="import table"> stores the latest
+announcement throughout suppression. This also makes it visible to pre-policy
+BMP sessions. At reuse, BIRD checks whether the path is still present, updates
+recursive next hop resolution and applies the current import policy. A path
+awaiting refresh must first be confirmed by the peer.
+
+<p>Both <cf/import table compact/ and <cf/import table on/ are supported.
+Explicitly disabling the import table conflicts with damping. Allow memory
+for all received paths in that table, including those rejected by import
+filters. Only paths that incur a penalty need additional history.
+
+<p>The following options are available inside the <cf/damping/ block.
+The short form <cf/damping on/ enables enforcement with the default settings.
+
+<descrip>
+	<tag><label id="bgp-damping-half-life">half life <m/seconds/</tag>
+	The time it takes for a penalty to halve. The range is 1 to 604800
+	seconds and the default is 900 (15 minutes).
+
+	<tag><label id="bgp-damping-reuse">reuse <m/number/</tag>
+	Make a suppressed path eligible for import again when its penalty
+	reaches this value. It must be positive and less than <cf/suppress/.
+	The default is 750.
+
+	<tag><label id="bgp-damping-suppress">suppress <m/number/</tag>
+	Suppress a path when its penalty reaches or exceeds this value.
+	The default is 12000 and the maximum is 1000000.
+
+	<tag><label id="bgp-damping-max-suppress-time">max suppress time <m/seconds/</tag>
+	Limit the computed hold after the last penalized change. Further
+	changes can extend it. The range is 1 to 604800 seconds and the
+	default is 3600 (one hour). The penalty is capped at the smaller of
+	1000000 and the value that decays to <cf/reuse/ in this time.
+	The cap must allow the configured <cf/suppress/ threshold to be
+	reached. For example, with the defaults it takes four half-lives
+	for 12000 to decay to 750.
+
+	<tag><label id="bgp-damping-withdraw-penalty">withdraw penalty <m/number/</tag>
+	Add this amount when the peer withdraws an existing path.
+	The range is 1 to 1000000 and the default is 1000.
+
+	<tag><label id="bgp-damping-change-penalty">change penalty <m/number/</tag>
+	Add this amount for an attribute change. Use zero to count only
+	withdrawals. The range is 0 to 1000000 and the default is 500.
+
+	<tag><label id="bgp-damping-limit">limit <m/number/</tag>
+	Bound the number of histories per channel. At the limit BIRD continues
+	to update existing histories and accepts new paths under normal
+	import policy without recording new penalties. The range is 1 to
+	16777216 and the default is 100000. BIRD forgets a history when the
+	penalty falls to half the smallest positive value among <cf/reuse/,
+	<cf/withdraw penalty/ and <cf/change penalty/ (250 by default).
+
+	<tag><label id="bgp-damping-monitor">monitor <m/switch/</tag>
+	Calculate penalties and report which paths would be suppressed
+	while continuing to import them normally. The default is off.
+</descrip>
+
+<p>Use the following commands to compare penalties, received paths and
+imported paths for the example above.
+<code>
+show protocols all transit1
+show bgp damping transit1 198.51.100.0/24
+show route import table transit1.ipv4 all
+show route protocol transit1 all
+</code>
+
+<p>The protocol report includes the current history size and suppression
+count, cumulative transitions into suppression and the number of penalties
+skipped at the history limit. In monitor mode the counts describe simulated
+suppression. Use <ref id="cli-clear-bgp-damping" name="clear bgp damping">
+to release a path manually. A new session, including a graceful restart by
+the peer, starts with empty history.
+
 <sect1>Reconfiguration
 <label id="bgp-reconfiguration">
 
@@ -4228,6 +4358,10 @@ direction (re-export of routes to the BGP neighbor):
 	<item><cf/interface range/ if the already existing option is updated to another value.
 </itemize>
 
+<p>Changing only <cf/monitor/ in a <cf/damping/ block preserves the BGP
+session, penalties and deadlines. BIRD applies or releases existing holds
+in batches. Changing an import filter also preserves damping history.
+
 <p>Channel options that cause a restart when changed:
 <itemize>
 	<item><cf/table/
@@ -4240,6 +4374,7 @@ direction (re-export of routes to the BGP neighbor):
 	<item><cf/extended next hop/
 	<item><cf/add paths/
 	<item><cf/import table/
+	<item><cf/damping/ (except <cf/monitor/)
 	<item><cf/export table/
 	<item><cf/igp table/
 	<item><cf/base table/
@@ -7360,7 +7495,7 @@ versions of BIRD:
 
 <itemize>
 <item>Opaque LSA's
-<item>Route aggregation and flap dampening
+<item>Route aggregation
 <item>Multicast routing protocols
 <item>Ports to other systems
 </itemize>
