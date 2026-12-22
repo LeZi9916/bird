@@ -14,6 +14,7 @@
 
 #define DAMPING_MAX_PENALTY	1000000
 #define DAMPING_BATCH		128
+#define DAMPING_HEAP_MIN	16
 
 const struct bgp_damping_config bgp_damping_defaults = {
   .half_life = 900,
@@ -146,6 +147,14 @@ damping_remove(struct bgp_damping *d, struct damping_entry *h)
   uint count = d->heap.used - 1;
   HEAP_DELETE(d->heap.data, count, struct damping_entry *, DH_LESS, DH_SWAP, h->index);
   BUFFER_POP(d->heap);
+  /* Return space after a burst without resizing on every flap. Heap
+   * indices stay valid when the pointer array moves. */
+  if ((d->heap.size > DAMPING_HEAP_MIN) && (d->heap.used <= d->heap.size / 4))
+  {
+    d->heap.size = MAX(d->heap.size / 2, DAMPING_HEAP_MIN);
+    d->heap.data = mb_realloc(d->heap.data, BUFFER_SIZE(d->heap));
+  }
+
   HASH_REMOVE2(d->history, DH, d->pool, h);
   sl_free(h);
 }
@@ -364,7 +373,7 @@ bgp_damping_start(struct bgp_channel *c)
   HASH_INIT(d->history, p, 6);
   init_list(&d->entries);
   init_list(&d->readers);
-  BUFFER_INIT(d->heap, p, 16);
+  BUFFER_INIT(d->heap, p, DAMPING_HEAP_MIN);
   BUFFER_PUSH(d->heap) = NULL;
   d->timer = tm_new_init(p, damping_timeout, d, 0, 0);
   d->work = ev_new_init(p, damping_work, d);

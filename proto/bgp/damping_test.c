@@ -339,8 +339,11 @@ t_burst(void)
 {
   setup(short_config());
   for (uint i = 1; i <= 2048; i++)
-  {
     announce(i, 0, 1);
+  size_t stable = rmemsize(channel.pool).effective;
+
+  for (uint i = 1; i <= 2048; i++)
+  {
     withdraw(i, 0);
     announce(i, 0, 2);
     withdraw(i, 0);
@@ -348,6 +351,7 @@ t_burst(void)
   }
 
   bt_assert(!channel.c.table->rt_count && (timers_count(&main_timeloop) == 1));
+  bt_assert(rmemsize(channel.pool).effective > stable);
   advance(20 S);
   bt_assert(channel.c.table->rt_count && (channel.c.table->rt_count < 2048));
   bt_assert(!EMPTY_LIST(global_work_list) && !timers_count(&main_timeloop));
@@ -375,6 +379,7 @@ t_burst(void)
   for (uint i = 0; i < 64; i++)
     ev_run_list(&global_work_list);
   bt_assert(EMPTY_LIST(global_work_list) && !timers_count(&main_timeloop));
+  bt_assert(rmemsize(channel.pool).effective == stable);
   cleanup();
   return 1;
 }
