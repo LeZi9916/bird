@@ -334,8 +334,12 @@ def check_monitor_switch(r, source):
     source.sendall(update(V6, 63))
     r.expect("show route import table rfd.ipv6 all", "BGP.med: 63")
     assert V6 not in r.cli(main6)
-    for prefix in (V4, V6):
-        assert "Cleared 1" in r.cli("clear bgp damping rfd " + prefix)
+    r.cli("clear bgp damping rfd", expected_error=9001)
+    r.cli("clear bgp damping rfd all path 0", expected_error=9001)
+    r.cli("clear bgp damping rfd all", restricted=True, expected_error=8007)
+    assert r.cli(show + " all").count("suppressed") == 2
+    assert "Cleared 2" in r.cli("clear bgp damping rfd all")
+    assert "No damping history" in r.cli(show)
     r.expect(main4, "BGP.med: 61")
     r.expect(main6, "BGP.med: 63")
     print("Live monitoring changes preserved both histories and the original TCP session")
@@ -357,7 +361,14 @@ def check_paths(r, sock):
     assert "path 101" not in r.cli(show) and "path 202" in r.cli(show + " path 202")
     assert "Cleared 1" in r.cli("clear bgp damping multipath " + V4)
     r.expect(main, "BGP.med: 44")
-    print("ADD-PATH isolation, restricted CLI and selective clearing passed")
+    # Both endpoints of the unsigned path ID range are valid on the wire.
+    for path in (0, 0xffffffff):
+        sock.sendall(update(V4, 45, path) + (update(V4, path=path) + update(V4, 46, path)) * 2)
+        r.expect(f"{show} path {path}", "suppressed")
+    assert "Cleared 1" in r.cli(f"clear bgp damping multipath {V4} path 4294967295")
+    assert "path 0 " in r.cli(show) and "path 4294967295 " not in r.cli(show)
+    assert "Cleared 1" in r.cli(f"clear bgp damping multipath {V4} path 0")
+    print("ADD-PATH isolation, unsigned path IDs, restricted CLI and selective clearing passed")
 
 
 def check_walk(r, sock):
@@ -365,11 +376,18 @@ def check_walk(r, sock):
     # reader around during shutdown and abandon another in mid-command.
     size = 4096
     prefixes = [f"100.64.{i // 256}.{i % 256}/32" for i in range(size)]
-    sock.sendall(b"".join(update(n, 45, 1) + update(n, path=1) for n in prefixes))
+    churn = b"".join(update(n, 45, 1) + update(n, path=1) for n in prefixes)
+    sock.sendall(churn)
     r.expect("show protocols all multipath", f"{size}/100000 paths")
     result = r.cli("show bgp damping multipath")
     records = re.findall(r"ipv4 (\S+) path 1 penalty", result)
     assert len(records) == size and set(records) == set(prefixes)
+    assert "No damping history" in r.cli("show bgp damping multipath " + V4)
+    assert f"Cleared {size} damping records" in r.cli("clear bgp damping multipath all")
+    assert "Cleared 0 damping records" in r.cli("clear bgp damping multipath all")
+    assert "No damping history" in r.cli("show bgp damping multipath")
+    sock.sendall(churn)
+    r.expect("show protocols all multipath", f"{size}/100000 paths")
     for abandon in (True, False):
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(5)

@@ -44,7 +44,7 @@ CF_KEYWORDS(DAMPING, HALF, LIFE, REUSE, SUPPRESS, WITHDRAW, PENALTY, MONITOR, CL
 
 %type <i> bgp_nh bgp_llnh bgp_auth_type bgp_role_name tcp_ao_algorithm
 %type <i32> bgp_afi
-%type <net> bgp_damping_prefix
+%type <net> bgp_damping_prefix bgp_damping_target
 %type <i64> bgp_damping_path
 
 CF_KEYWORDS(CEASE, PREFIX, LIMIT, HIT, ADMINISTRATIVE, SHUTDOWN, RESET, PEER,
@@ -528,6 +528,11 @@ bgp_proto_channel: bgp_channel_start bgp_channel_opt_list bgp_channel_end;
 
 bgp_damping_prefix:
    /* empty */ { $$ = (net_addr) {}; }
+ | bgp_damping_target
+ ;
+
+bgp_damping_target:
+   ALL { $$ = (net_addr) {}; }
  | net_ip
  ;
 
@@ -537,11 +542,11 @@ bgp_damping_path:
  ;
 
 CF_CLI_HELP(SHOW BGP, ..., [[Show BGP information]])
-CF_CLI(SHOW BGP DAMPING, symbol_known bgp_damping_prefix bgp_damping_path, <name> [<prefix> [path <id>]], [[Show route flap penalties and reuse times]])
+CF_CLI(SHOW BGP DAMPING, symbol_known bgp_damping_prefix bgp_damping_path, <name> [all | <prefix> [path <id>]], [[Show route flap penalties and reuse times]])
 { bgp_damping_cmd(proto_get_named($4, &proto_bgp), &$5, $6, false); };
 
 CF_CLI_HELP(CLEAR BGP, ..., [[Clear BGP state]])
-CF_CLI(CLEAR BGP DAMPING, symbol_known net_ip bgp_damping_path, <name> <prefix> [path <id>], [[Clear route flap history for a prefix]])
+CF_CLI(CLEAR BGP DAMPING, symbol_known bgp_damping_target bgp_damping_path, <name> (all | <prefix> [path <id>]), [[Clear route flap history and re-evaluate held paths]])
 { bgp_damping_cmd(proto_get_named($4, &proto_bgp), &$5, $6, true); };
 
 
