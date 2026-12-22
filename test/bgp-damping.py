@@ -236,6 +236,7 @@ protocol bgp {name} {{
                 self.expect(f"show protocols {name}", "Established")
             check_damping(self, source, plain, observe)
             check_monitor_switch(self, source)
+            check_clear_during_refresh(self, source)
             check_paths(self, paths)
             check_walk(self, paths)
             check_restart(self, source)
@@ -344,6 +345,32 @@ def check_monitor_switch(r, source):
     r.expect(main4, "BGP.med: 61")
     r.expect(main6, "BGP.med: 63")
     print("Live monitoring changes preserved both histories and the original TCP session")
+
+
+def check_clear_during_refresh(r, source):
+    main4 = "show route table master4 protocol rfd all"
+    main6 = "show route table master6 protocol rfd all"
+    raw4 = "show route import table rfd.ipv4 all"
+    source.sendall((update(V4) + update(V4, 71)) * 3 + (update(V6) + update(V6, 72)) * 3)
+    r.expect("show route import table rfd.ipv6 all", "BGP.med: 72")
+    assert r.cli("show bgp damping rfd").count("suppressed") == 2
+
+    # Neither a new policy nor a pending refresh may be bypassed by a
+    # manual clear. The other prefix is a barrier for the beginning of RR.
+    r.write("none")
+    r.cli("configure")
+    source.sendall(refresh(2, 1) + update(OTHER6, 73))
+    r.expect(main6, "BGP.med: 73")
+    assert "Cleared 2" in r.cli("clear bgp damping rfd all")
+    assert V4 not in r.cli(main4) and V6 not in r.cli(main6)
+    assert "BGP.med: 71" in r.cli(raw4)
+    source.sendall(update(V6, 72) + refresh(2, 2))
+    r.expect(main6, "BGP.med: 72")
+    r.write()
+    r.cli("configure")
+    r.expect(main4, "BGP.med: 71")
+    assert "No damping history" in r.cli("show bgp damping rfd")
+    print("Manual clearing honored a rejecting filter and a pending refresh")
 
 
 def check_paths(r, sock):

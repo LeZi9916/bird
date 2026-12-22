@@ -92,8 +92,16 @@ test_import(bool compact)
   c.in_filter = FILTER_ACCEPT;
   bt_assert(rt_reload_channel(&c) && (main->rt_count == 1));
 
-  /* Do not resurrect a stale or withdrawn path. */
+  /* The active import limit is checked again when the hold ends. */
   send_path(&c, n, src, 104);
+  c.in_limit = (struct channel_limit) { .action = PLA_BLOCK, .state = PLS_BLOCKED };
+  rt_set_import_hold(&c, n, src, false);
+  bt_assert(!main->rt_count && (c.in_table->rt_count == 1));
+  c.in_limit = (struct channel_limit) {};
+  bt_assert(rt_reload_channel(&c) && (main->rt_count == 1));
+
+  /* Do not resurrect a stale or withdrawn path. */
+  send_path(&c, n, src, 107);
   rt_refresh_begin(c.in_table, &c);
   rt_set_import_hold(&c, n, src, false);
   bt_assert(!main->rt_count);
