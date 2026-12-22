@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Run against a BIRD build with BGP enabled. Uses only loopback and a private control socket."""
+"""Test BGP damping over loopback. Run the optional FIB test in a fresh Linux network namespace."""
 
+import argparse
+from contextlib import contextmanager
 import ipaddress
+import json
 from pathlib import Path
 import re
 import socket
@@ -38,7 +41,7 @@ def attribute(flags, code, data):
     return bytes([flags, code, len(data)]) + data
 
 
-def update(prefix, med=None, path=None):
+def update(prefix, med=None, path=None, nexthop=None):
     """MED None denotes a withdrawal. Advertise two-octet ASNs and unicast NLRI."""
     net = ipaddress.ip_network(prefix)
     nlri = bytes([net.prefixlen]) + net.network_address.packed[:(net.prefixlen + 7) // 8]
@@ -53,9 +56,9 @@ def update(prefix, med=None, path=None):
         attrs = attribute(64, 1, b"\0") + attribute(64, 2, struct.pack("!BBH", 2, 1, 65001))
         attrs += attribute(128, 4, struct.pack("!I", med))
         if net.version == 4:
-            attrs += attribute(64, 3, socket.inet_aton("192.0.2.1"))
+            attrs += attribute(64, 3, socket.inet_aton(nexthop or "192.0.2.1"))
         else:
-            hop = socket.inet_pton(socket.AF_INET6, "2001:db8:ffff::1")
+            hop = socket.inet_pton(socket.AF_INET6, nexthop or "2001:db8:ffff::1")
             attrs += attribute(128, 14, b"\0\2\1\x10" + hop + b"\0" + nlri)
             nlri = b""
     return packet(2, struct.pack("!HH", 0, len(attrs)) + attrs + nlri)
@@ -206,28 +209,33 @@ protocol bgp {name} {{
         except AssertionError as ex:
             raise AssertionError((command, text, str(ex))) from ex
 
-    def run(self):
-        self.check_config()
-        self.write()
+    @contextmanager
+    def daemon(self):
         proc = subprocess.Popen([self.binary, "-f", "-c", self.config, "-s", self.control])
         try:
             wait_for(self.control.exists, bool)
-            with peer(self.ports["rfd"], gr=True) as source, peer(self.ports["plain"]) as plain, \
-                    peer(self.ports["observe"]) as observe, peer(self.ports["multipath"], add_path=True) as paths:
-                for name in self.ports:
-                    self.expect(f"show protocols {name}", "Established")
-                check_damping(self, source, plain, observe)
-                check_paths(self, paths)
-                check_walk(self, paths)
-                check_restart(self, source)
+            yield
         finally:
             proc.terminate()
             try:
-                assert proc.wait(timeout=5) == 0
+                status = proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
                 raise
+            assert status == 0, status
+
+    def run(self):
+        self.check_config()
+        self.write()
+        with self.daemon(), peer(self.ports["rfd"], gr=True) as source, peer(self.ports["plain"]) as plain, \
+                peer(self.ports["observe"]) as observe, peer(self.ports["multipath"], add_path=True) as paths:
+            for name in self.ports:
+                self.expect(f"show protocols {name}", "Established")
+            check_damping(self, source, plain, observe)
+            check_paths(self, paths)
+            check_walk(self, paths)
+            check_restart(self, source)
 
 
 def check_damping(r, source, plain, observe):
@@ -357,6 +365,104 @@ def check_restart(r, source):
     print("Graceful session restart reset the old history and pending releases")
 
 
+def check_fib(r, work):
+    """Two eBGP sources, an iBGP receiver and an isolated Linux kernel table."""
+    if sys.platform != "linux" or socket.if_nameindex() != [(1, "lo")]:
+        raise SystemExit("Run the FIB test in a fresh Linux network namespace using unshare -n")
+
+    def ip(*args):
+        return subprocess.check_output(["ip", *args], text=True, timeout=5)
+
+    ip("link", "set", "lo", "up")
+    ip("link", "add", "rfdhop", "type", "dummy")
+    ip("link", "set", "rfdhop", "up")
+    ip("addr", "add", "192.0.2.254/24", "dev", "rfdhop")
+    ip("-6", "addr", "add", "2001:db8:ffff::fe/64", "dev", "rfdhop", "nodad")
+
+    def fib():
+        routes = [route for af in ("-4", "-6")
+                  for route in json.loads(ip(af, "-j", "route", "show", "table", "all", "proto", "bird"))
+                  if str(route.get("table")) == "209"]
+        return {route["dst"]: route.get("gateway") for route in routes}
+
+    def link(local, remote, sending):
+        mode = "passive;" if sending else "connect delay time 1; connect retry time 1;"
+        policy = ("import none; export where source = RTS_BGP; next hop keep on;"
+                  if sending else "import all; export none;")
+        return f"""
+protocol bgp linkpeer {{
+  local {HOST} port {local} as 65000;
+  neighbor {HOST} port {remote} as 65000;
+  strict bind;
+  {mode}
+  ipv4 {{ {policy} }};
+  ipv6 {{ next hop address 2001:db8:ffff::fe; {policy} }};
+}}
+"""
+
+    work.mkdir()
+    receiver = Router(r.binary, work)
+    a, b = r.ports["observe"], r.ports["multipath"]
+    common = """
+log stderr all;
+protocol device {}
+protocol direct connected { ipv4; ipv6; interface "rfdhop"; }
+"""
+    kernel = """
+protocol kernel k4 { kernel table 209; ipv4 { import none; export where source = RTS_BGP; }; }
+protocol kernel k6 { kernel table 209; ipv6 { import none; export where source = RTS_BGP; }; }
+"""
+    damping = ("damping { half life 3; reuse 500; suppress 1600; max suppress time 6;"
+               " withdraw penalty 2000; change penalty 1600; };")
+    policy = "filter { bgp_local_pref = 200; accept; }"
+    v6 = ("ipv6 { next hop address 2001:db8:ffff::fe; import table on; import "
+          + policy + "; export none; " + damping + " };")
+    config = ("router id 192.0.2.9;\n" + common + kernel + link(a, b, True)
+              + r.session("rfd", damping, policy, v6) + r.session("plain", ""))
+    r.config.write_text(config)
+    receiver.config.write_text("router id 192.0.2.10;\n" + common + link(b, a, False))
+    remote4 = "show route table master4 protocol linkpeer all"
+    remote6 = "show route table master6 protocol linkpeer all"
+
+    with r.daemon(), receiver.daemon(), peer(r.ports["rfd"]) as source, peer(r.ports["plain"]) as backup:
+        r.expect("show protocols linkpeer", "Established", timeout=8)
+        backup.sendall(update(V4, 3, nexthop="192.0.2.2"))
+        source.sendall(update(V4, 1) + update(V6, 2))
+        receiver.expect(remote4, "BGP.next_hop: 192.0.2.1")
+        receiver.expect(remote6, "BGP.next_hop: 2001:db8:ffff::1")
+        wait_for(fib, lambda routes: routes == {V4: "192.0.2.1", V6: "2001:db8:ffff::1"})
+
+        # Suppress a replacement and a re-announcement. Only IPv4 has a backup.
+        source.sendall(update(V4, 4, nexthop="192.0.2.3") + update(V6)
+                       + update(V6, 5, nexthop="2001:db8:ffff::3"))
+        r.expect("show route import table rfd.ipv6 all", "BGP.med: 5")
+        assert r.cli("show bgp damping rfd").count("suppressed") == 2
+        receiver.expect(remote4, "BGP.next_hop: 192.0.2.2")
+        wait_for(lambda: receiver.cli(remote6), lambda out: V6 not in out)
+        wait_for(fib, lambda routes: routes == {V4: "192.0.2.2"})
+
+        # Change recursive resolution during the hold. On reuse the receiver
+        # sees the peer's NEXT_HOP while the FIB needs the new immediate gateway.
+        r.config.write_text(config + "protocol static resolver { ipv4; route 192.0.2.3/32 via 192.0.2.4; }\n")
+        r.cli("configure")
+        r.expect("show route protocol resolver", "via 192.0.2.4")
+        assert fib() == {V4: "192.0.2.2"}
+        receiver.expect(remote4, "BGP.next_hop: 192.0.2.3", timeout=8)
+        receiver.expect(remote6, "BGP.next_hop: 2001:db8:ffff::3", timeout=8)
+        wait_for(fib, lambda routes: routes == {V4: "192.0.2.4", V6: "2001:db8:ffff::3"})
+
+    assert not fib()
+    print("Kernel and iBGP failover, withdrawal, recursive next hop, automatic reuse and shutdown passed")
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("build", type=Path, help="BIRD build directory")
+    parser.add_argument("--fib", action="store_true", help="run the Linux FIB test under unshare -n")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="bird-rfd-") as directory:
-        Router(Path(sys.argv[1]).resolve() / "bird", Path(directory)).run()
+        router = Router(args.build.resolve() / "bird", Path(directory))
+        if args.fib:
+            check_fib(router, Path(directory) / "receiver")
+        else:
+            router.run()
