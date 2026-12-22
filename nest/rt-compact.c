@@ -283,7 +283,13 @@ rt_compact_prune(rtable *tab, bool all)
     struct rt_compact_route *r = rt_compact_entry(tab, id);
     if (all || (r->flags & (REF_STALE | REF_DISCARD)))
     {
-      rt_prune_export_maps(tab, id);
+      if (!EMPTY_LIST(tab->channels))
+      {
+	struct rt_compact_view view;
+	rt_compact_view(tab, prefix, id, &view);
+	view.network.routes = NULL;
+	rt_prune_import_notify(tab, &view.route, all);
+      }
       rt_compact_remove(tab, prefix, rt_compact_find(tab, prefix, r->src));
     }
   }

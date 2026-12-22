@@ -3825,17 +3825,22 @@ rt_reload_channel_abort(struct channel *c)
   }
 }
 
-/* Synchronous import-table pruning skips normal withdrawal processing.
- * Forget the old ID on pre-policy consumers before it can be reused. */
+/* An enhanced refresh can remove a pre-policy path without a withdrawal
+ * from the peer. Announce its removal to observers without charging a flap.
+ * During a session reset the peer is already down, so just forget the ID. */
 void
-rt_prune_export_maps(rtable *t, u32 id)
+rt_prune_import_notify(rtable *t, rte *old, bool all)
 {
+  if (!all)
+    rte_announce(t, RA_ANY, old->net, NULL, old, NULL, NULL);
+
+  /* Also clear any remaining mappings on inactive channels. */
   struct channel *c;
   node *n;
   WALK_LIST2(c, n, t->channels, table_node)
-    if (bmap_test(&c->export_map, id))
+    if (bmap_test(&c->export_map, old->id))
     {
-      bmap_clear(&c->export_map, id);
+      bmap_clear(&c->export_map, old->id);
       c->stats.exp_routes--;
     }
 }
@@ -3862,18 +3867,20 @@ again:
     {
       if (all || (e->flags & (REF_STALE | REF_DISCARD)))
       {
+	if (route_readers)
+	  rte_readers_update(e, e->next);
+	*ee = e->next;
+
 	struct channel *c = e->sender;
 	if (c->in_table == t)
 	{
 	  if (c->reload_next_rte == e)
 	    c->reload_next_rte = e->next;
-	  rt_prune_export_maps(t, e->id);
+	  if (!EMPTY_LIST(t->channels))
+	    rt_prune_import_notify(t, e, all);
 	  hmap_clear(&t->id_map, e->id);
 	}
 
-	if (route_readers)
-	  rte_readers_update(e, e->next);
-	*ee = e->next;
 	rte_free_quick(e);
 	t->rt_count--;
       }

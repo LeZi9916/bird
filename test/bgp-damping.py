@@ -69,18 +69,20 @@ def refresh(afi, subtype):
     return packet(5, struct.pack("!HBB", afi, subtype, 1))
 
 
-def receive(sock, kind):
-    def read(n):
-        data = b""
-        while len(data) < n:
-            chunk = sock.recv(n - len(data))
-            assert chunk, "Unexpected BGP disconnect"
-            data += chunk
-        return data
+def read_exact(sock, n):
+    data = b""
+    while len(data) < n:
+        chunk = sock.recv(n - len(data))
+        assert chunk, "Unexpected peer disconnect"
+        data += chunk
+    return data
 
-    marker, length, received = struct.unpack("!16sHB", read(19))
-    data = read(length - 19)
+
+def receive(sock, kind):
+    marker, length, received = struct.unpack("!16sHB", read_exact(sock, 19))
+    data = read_exact(sock, length - 19)
     assert marker == b"\xff" * 16 and received == kind, (received, data.hex())
+    return data
 
 
 def peer(port, add_path=False, gr=False):
@@ -510,6 +512,95 @@ def check_defaults(r):
     print("Default decay, maximum hold, dual-stack reuse and history collection passed")
 
 
+def bmp_event(station):
+    """Read one pre- or post-policy UPDATE from the local BMP collector."""
+    while True:
+        version, size, kind = struct.unpack("!BIB", read_exact(station, 6))
+        assert version == 3 and size >= 6
+        if kind in (3, 4):  # Peer Up and Initiation
+            read_exact(station, size - 6)
+            continue
+        assert kind == 0
+        peer_header = read_exact(station, 42)
+        policy = "post" if peer_header[1] & 0x40 else "pre"
+        data = receive(station, 2)
+        assert size == 6 + 42 + 19 + len(data)
+        length = int.from_bytes(data[:2], "big")
+        withdrawn, data = data[2:2 + length], data[2 + length:]
+        length = int.from_bytes(data[:2], "big")
+        attrs, nlri = data[2:2 + length], data[2 + length:]
+        med = None
+        prefix = V4
+        while attrs:
+            flags, code = attrs[:2]
+            pos = 4 if flags & 16 else 3
+            end = pos + int.from_bytes(attrs[2:pos], "big")
+            value, attrs = attrs[pos:end], attrs[end:]
+            if code == 4:
+                med = int.from_bytes(value, "big")
+            elif code == 14:  # MP_REACH_NLRI
+                prefix, nlri = V6, value[5 + value[3]:]
+            elif code == 15:  # MP_UNREACH_NLRI
+                prefix, withdrawn = V6, value[3:]
+        if not nlri and not withdrawn:  # End-of-RIB
+            return policy, prefix, "eor"
+        net = ipaddress.ip_network(prefix)
+        assert (nlri or withdrawn) == bytes([net.prefixlen]) + net.network_address.packed[:net.prefixlen // 8]
+        assert bool(withdrawn) == (med is None)
+        return policy, prefix, med
+
+
+def check_bmp(r):
+    damping = "damping { half life 60; reuse 500; suppress 1600; max suppress time 120; change penalty 2000; };"
+    v6 = ("ipv6 { next hop address 2001:db8::9; import all; export none; import table on; "
+          + damping + " };")
+    with socket.socket() as listener:
+        listener.bind((HOST, 0))
+        listener.listen()
+        listener.settimeout(5)
+        bmp = f"""
+protocol bmp collector {{
+  station address ip {HOST} port {listener.getsockname()[1]};
+  monitoring rib in pre_policy;
+  monitoring rib in post_policy;
+}}
+"""
+        r.config.write_text("router id 192.0.2.9;\nprotocol device {}\n" + bmp + r.session("rfd", damping, v6=v6))
+        with r.daemon(), listener.accept()[0] as station, peer(r.ports["rfd"]) as source:
+            station.settimeout(5)
+
+            def expect(views):
+                # One path per family, MED None denotes a withdrawal.
+                wanted = {(view, n, med) for view, med in views.items() for n in (V4, V6)}
+                actual = {bmp_event(station) for _ in wanted}
+                assert actual == wanted, (actual, wanted)
+
+            def send(med):
+                source.sendall(update(V4, med) + update(V6, med))
+
+            # Finish the initial empty table feeds before announcing paths.
+            expect({"pre": "eor", "post": "eor"})
+            r.expect("show protocols rfd", "Established")
+            send(1)
+            expect({"pre": 1, "post": 1})
+            send(2)
+            expect({"pre": 2, "post": None})
+            send(3)
+            expect({"pre": 3})
+            r.cli("clear bgp damping rfd all")
+            expect({"post": 3})
+            send(4)
+            expect({"pre": 4, "post": None})
+            source.sendall(refresh(1, 1) + refresh(1, 2) + refresh(2, 1) + refresh(2, 2))
+            expect({"pre": None})
+            assert "Cleared 2" in r.cli("clear bgp damping rfd all")
+            send(5)
+            expect({"pre": 5, "post": 5})
+            send(None)
+            expect({"pre": None, "post": None})
+    print("BMP pre-policy and post-policy updates, holds, release and refresh pruning passed")
+
+
 def check_fib(r, work):
     """Two eBGP sources, an iBGP receiver and an isolated Linux kernel table."""
     if sys.platform != "linux" or socket.if_nameindex() != [(1, "lo")]:
@@ -604,12 +695,15 @@ if __name__ == "__main__":
     parser.add_argument("build", type=Path, help="BIRD build directory")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fib", action="store_true", help="run the Linux FIB test under unshare -n")
+    mode.add_argument("--bmp", action="store_true", help="verify both BMP views with a loopback collector")
     mode.add_argument("--defaults", action="store_true", help="run the 84-minute default timer test")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="bird-rfd-") as directory:
         router = Router(args.build.resolve() / "bird", Path(directory))
         if args.fib:
             check_fib(router, Path(directory) / "receiver")
+        elif args.bmp:
+            check_bmp(router)
         elif args.defaults:
             check_defaults(router)
         else:

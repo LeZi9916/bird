@@ -11,6 +11,13 @@
 
 static uint added, changed, withdrawn;
 
+static void
+observe_prune(struct proto *p UNUSED, struct channel *c UNUSED, net *n, rte *new, rte *old)
+{
+  bt_assert(!new && old && (old->id == 1) && (old->flags & REF_HELD));
+  bt_assert(old->net == n && !n->routes);
+}
+
 static bool
 hold_path(struct channel *c UNUSED, const net_addr *n UNUSED, struct rte_src *src UNUSED,
 	  const rta *old, const rta *new)
@@ -134,18 +141,34 @@ test_import(bool compact)
   bt_assert(!rt_reload_channel(&c) && c.reload_active);
 
   /* Simulate a pre-policy consumer which has seen the first path. */
-  struct channel observer = {};
+  uint before_prune = withdrawn;
+  struct proto monitor = { .rt_notify = observe_prune };
+  struct channel observer = {
+    .proto = &monitor, .table = c.in_table, .ra_mode = RA_ANY,
+    .channel_state = CS_UP, .export_state = ES_READY,
+  };
   bmap_init(&observer.export_map, p, 64);
   bmap_set(&observer.export_map, 1);
   observer.stats.exp_routes = 1;
   add_tail(&c.in_table->channels, &observer.table_node);
   rt_prune_sync(c.in_table, 0);
   bt_assert(!observer.stats.exp_routes && !bmap_test(&observer.export_map, 1));
+  bt_assert((observer.stats.exp_withdraws_accepted == 1) && (withdrawn == before_prune));
   rem_node(&observer.table_node);
-  bmap_free(&observer.export_map);
   bt_assert(!c.reload_next_rte && !c.in_table->rt_count && !src->uc);
   bt_assert(hmap_first_zero(&c.in_table->id_map) == 1);
   bt_assert(rt_reload_channel(&c) && !c.reload_active);
+
+  /* On session reset a peer-down notification covers all paths. */
+  send_path(&c, n, src, 111);
+  bmap_set(&observer.export_map, 1);
+  observer.stats.exp_routes = 1;
+  add_tail(&c.in_table->channels, &observer.table_node);
+  rt_prune_sync(c.in_table, 1);
+  bt_assert(!observer.stats.exp_routes && !bmap_test(&observer.export_map, 1));
+  bt_assert((observer.stats.exp_withdraws_accepted == 1) && !src->uc);
+  rem_node(&observer.table_node);
+  bmap_free(&observer.export_map);
 
   /* Rejected input never reaches the hook. */
   c.rx_limit = (struct channel_limit) { .action = PLA_BLOCK, .state = PLS_BLOCKED };
