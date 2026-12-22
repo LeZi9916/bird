@@ -165,6 +165,15 @@ struct bgp_config {
   struct bfd_options *bfd;		/* Use BFD for liveness detection */
 };
 
+struct bgp_damping_config {
+  uint enabled;
+  uint monitor;				/* Calculate penalties without holding paths */
+  uint half_life, max_suppress;		/* Seconds */
+  uint reuse, suppress;			/* Penalty thresholds */
+  uint withdraw_penalty, change_penalty;
+  uint limit;				/* Maximum number of path histories */
+};
+
 struct bgp_channel_config {
   struct channel_config c;
 
@@ -196,6 +205,7 @@ struct bgp_channel_config {
   u32 cost;				/* IGP cost for direct next hops */
   u8 import_table;			/* Use c.in_table as Adj-RIB-In */
   u8 export_table;			/* Use c.out_table as Adj-RIB-Out */
+  struct bgp_damping_config damping;
 
   struct rtable_config *igp_table_ip4;	/* Table for recursive IPv4 next hop lookups */
   struct rtable_config *igp_table_ip6;	/* Table for recursive IPv6 next hop lookups */
@@ -446,6 +456,7 @@ struct bgp_channel {
   pool *pool;
   HASH(struct bgp_bucket) bucket_hash;	/* Hash table of route buckets */
   struct bgp_pace *pace;
+  struct bgp_damping *damping;
   struct bgp_bucket *withdraw_bucket;	/* Withdrawn routes */
   list bucket_queue;			/* Queue of buckets to send (struct bgp_bucket) */
 
@@ -730,6 +741,12 @@ int bgp_pace_update(struct bgp_channel *c, const net_addr *addr, rte *rt, bool a
 void bgp_pace_fill(struct bgp_channel *c);
 int bgp_pace_pending(struct bgp_channel *c);
 int bgp_pace_retry(struct bgp_channel *c);
+
+/* damping.c */
+extern const struct bgp_damping_config bgp_damping_defaults;
+const char *bgp_damping_validate(const struct bgp_damping_config *cf);
+void bgp_damping_start(struct bgp_channel *c);
+void bgp_damping_stop(struct bgp_channel *c);
 
 int bgp_rte_better(struct rte *, struct rte *);
 int bgp_rte_mergable(rte *pri, rte *sec);

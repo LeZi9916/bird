@@ -1,0 +1,298 @@
+/*
+ *	BIRD -- BGP route flap damping (RFC 2439, RFC 7196)
+ *
+ *	Can be freely distributed and used under the terms of the GNU GPL.
+ */
+
+#include <math.h>
+
+#include "nest/bird.h"
+#include "nest/protocol.h"
+#include "lib/heap.h"
+#include "proto/bgp/bgp.h"
+
+#define DAMPING_MAX_PENALTY	1000000
+#define DAMPING_BATCH		128
+
+const struct bgp_damping_config bgp_damping_defaults = {
+  .half_life = 900,
+  .max_suppress = 3600,
+  .reuse = 750,
+  .suppress = 12000,
+  .withdraw_penalty = 1000,
+  .change_penalty = 500,
+  .limit = 100000,
+};
+
+/*
+ * Each channel has its own history. Store only the key, not a reference to
+ * the route or source. The import table owns the current pre-policy path.
+ * A withdrawal, an enhanced refresh or a source GC can remove it at any time.
+ */
+struct damping_entry {
+  struct damping_entry *next;
+  double penalty;			/* Penalty at updated, before timer rounding */
+  btime updated;
+  btime due;			/* Next reuse or history expiration */
+  uint index;			/* Position in the deadline heap */
+  bool suppressed;
+  u32 path_id;
+  net_addr net;
+};
+
+struct bgp_damping {
+  struct bgp_channel *channel;
+  pool *pool;
+  slab *slab;
+  HASH(struct damping_entry) history;
+  BUFFER(struct damping_entry *) heap;
+  timer *timer;
+  btime forget_after;
+  uint suppressed;
+  u64 suppressions, skipped;
+};
+
+#define DH_KEY(h)		(&(h)->net), (h)->path_id
+#define DH_NEXT(h)		(h)->next
+#define DH_EQ(n1,i1,n2,i2)	(((i1) == (i2)) && net_equal(n1, n2))
+#define DH_FN(n,i)		u32_hash(net_hash(n) ^ u32_hash(i))
+#define DH_PARAMS		/4, *2, 1, 1, 6, 22
+
+HASH_DEFINE_REHASH_FN(DH, struct damping_entry)
+
+#define DH_LESS(x,y)		((x)->due < (y)->due)
+#define DH_SWAP(v,i,j,t)	(HEAP_SWAP(v, i, j, t), (v)[i]->index = (i), (v)[j]->index = (j))
+
+/* Time to reach the reuse threshold, negative for penalties below it. */
+static btime
+damping_delay(const struct bgp_damping_config *cf, double penalty)
+{
+  return (btime) ceil((cf->half_life S) * log2(penalty / cf->reuse));
+}
+
+static double
+damping_penalty(const struct bgp_damping_config *cf, const struct damping_entry *h, btime now)
+{
+  return h->penalty * exp2((double) (h->updated - now) / (cf->half_life S));
+}
+
+const char *
+bgp_damping_validate(const struct bgp_damping_config *cf)
+{
+  if (!cf->half_life || !cf->max_suppress ||
+      (cf->half_life > 604800) || (cf->max_suppress > 604800))
+    return "Damping half life and max suppress time must be 1-604800 seconds";
+
+  if (!cf->reuse || (cf->reuse >= cf->suppress) || (cf->suppress > DAMPING_MAX_PENALTY))
+    return "Damping thresholds must satisfy 0 < reuse < suppress <= 1000000";
+
+  if (!cf->withdraw_penalty || (cf->withdraw_penalty > DAMPING_MAX_PENALTY) ||
+      (cf->change_penalty > DAMPING_MAX_PENALTY))
+    return "Damping withdrawal penalty must be 1-1000000 and change penalty 0-1000000";
+
+  if (damping_delay(cf, cf->suppress) > (cf->max_suppress S))
+    return "Damping max suppress time is too short to reach the suppress threshold";
+
+  if (!cf->limit || (cf->limit > (1U << 24)))
+    return "Damping history limit must be 1-16777216";
+
+  return NULL;
+}
+
+/* One heap slot per history and one timer per channel. Repeated flaps move
+ * the same entry instead of leaving obsolete timers in a queue. */
+static void
+damping_schedule(struct bgp_damping *d, struct damping_entry *h, btime due)
+{
+  btime old = h->due;
+  h->due = due;
+
+  if (!h->index)
+  {
+    h->index = d->heap.used;
+    BUFFER_PUSH(d->heap) = h;
+    HEAP_INSERT(d->heap.data, h->index, struct damping_entry *, DH_LESS, DH_SWAP);
+  }
+  else if (old < h->due)
+    HEAP_INCREASE(d->heap.data, (d->heap.used - 1), struct damping_entry *, DH_LESS, DH_SWAP, h->index);
+  else if (old > h->due)
+    HEAP_DECREASE(d->heap.data, (d->heap.used - 1), struct damping_entry *, DH_LESS, DH_SWAP, h->index);
+}
+
+static void
+damping_remove(struct bgp_damping *d, struct damping_entry *h)
+{
+  uint count = d->heap.used - 1;
+  HEAP_DELETE(d->heap.data, count, struct damping_entry *, DH_LESS, DH_SWAP, h->index);
+  BUFFER_POP(d->heap);
+  HASH_REMOVE2(d->history, DH, d->pool, h);
+  sl_free(h);
+}
+
+static void
+damping_arm(struct bgp_damping *d, btime now)
+{
+  if (!d->history.count)
+    tm_stop(d->timer);
+  else if (d->heap.data[1]->due <= now)
+    tm_set_min(d->timer, now + 1 MS);
+  else
+    tm_set(d->timer, d->heap.data[1]->due);
+}
+
+static void
+damping_release(struct bgp_damping *d, struct damping_entry *h)
+{
+  struct bgp_channel *c = d->channel;
+  if (c->cf->damping.monitor || (c->c.channel_state != CS_UP))
+    return;
+
+  struct rte_src *src = rt_find_source(c->c.proto, h->path_id);
+  if (src)
+    rt_release_import(&c->c, &h->net, src);
+}
+
+/* If a new UPDATE beats the timer, it will submit the new path itself.
+ * In that case do not briefly reinstall an obsolete path. */
+static struct damping_entry *
+damping_expire(struct bgp_damping *d, struct damping_entry *h, btime now, bool release)
+{
+  if (h->suppressed)
+  {
+    h->suppressed = false;
+    d->suppressed--;
+    if (release)
+      damping_release(d, h);
+
+    if (h->due + d->forget_after > now)
+    {
+      damping_schedule(d, h, h->due + d->forget_after);
+      return h;
+    }
+  }
+
+  damping_remove(d, h);
+  return NULL;
+}
+
+static void
+damping_timeout(timer *t)
+{
+  struct bgp_damping *d = t->data;
+  btime now = current_time();
+
+  for (uint i = 0; (i < DAMPING_BATCH) && d->history.count; i++)
+  {
+    struct damping_entry *h = d->heap.data[1];
+    if (h->due > now)
+      break;
+
+    damping_expire(d, h, now, true);
+  }
+
+  /* Yield to the main loop even if a whole feed becomes reusable at once. */
+  damping_arm(d, now);
+}
+
+static bool
+damping_update(struct channel *C, const net_addr *n, struct rte_src *src,
+	       const rta *old, const rta *new)
+{
+  struct bgp_channel *c = (void *) C;
+  const struct bgp_damping_config *cf = &c->cf->damping;
+  struct bgp_damping *d = c->damping;
+  if (!old && !d->history.count)
+    return false;
+
+  u32 id = src->private_id;
+  struct damping_entry *h = HASH_FIND(d->history, DH, n, id);
+  btime now = current_time();
+
+  if (h && (h->due <= now))
+  {
+    h = damping_expire(d, h, now, false);
+    damping_arm(d, now);
+  }
+
+  /* An announcement after a withdrawal is free. Compare cached BGP
+   * attributes only, not locally computed preference or IGP resolution. */
+  uint increment = !new ? cf->withdraw_penalty :
+    (old && (old->eattrs != new->eattrs)) ? cf->change_penalty : 0;
+
+  if (increment)
+  {
+    double penalty = increment;
+    if (h)
+    {
+      penalty += damping_penalty(cf, h, now);
+      penalty = MIN(penalty, DAMPING_MAX_PENALTY);
+    }
+    else
+    {
+      if (d->history.count >= cf->limit)
+      {
+	d->skipped++;
+	return false;
+      }
+
+      h = sl_allocz(d->slab);
+      net_copy(&h->net, n);
+      h->path_id = id;
+      HASH_INSERT2(d->history, DH, d->pool, h);
+    }
+
+    /* Only exponentiate the configured time ratio if it is small enough
+     * to actually clip this penalty. */
+    btime delay = damping_delay(cf, penalty);
+    if (delay > (cf->max_suppress S))
+    {
+      delay = cf->max_suppress S;
+      penalty = cf->reuse * exp2((double) cf->max_suppress / cf->half_life);
+    }
+
+    h->penalty = penalty;
+    h->updated = now;
+    if (!h->suppressed && (penalty >= cf->suppress))
+    {
+      h->suppressed = true;
+      d->suppressed++;
+      d->suppressions++;
+    }
+
+    damping_schedule(d, h, now + delay + (h->suppressed ? 0 : d->forget_after));
+    damping_arm(d, now);
+  }
+
+  return h && h->suppressed && !cf->monitor;
+}
+
+void
+bgp_damping_start(struct bgp_channel *c)
+{
+  const struct bgp_damping_config *cf = &c->cf->damping;
+  pool *p = rp_new(c->pool, "BGP damping");
+  struct bgp_damping *d = c->damping = mb_allocz(p, sizeof(*d));
+  d->channel = c;
+  d->pool = p;
+  d->slab = sl_new(p, sizeof(struct damping_entry));
+  HASH_INIT(d->history, p, 6);
+  BUFFER_INIT(d->heap, p, 16);
+  BUFFER_PUSH(d->heap) = NULL;
+  d->timer = tm_new_init(p, damping_timeout, d, 0, 0);
+
+  /* Forget at half the reuse threshold or half the smallest nonzero
+   * increment, so that even small configured penalties can accumulate. */
+  uint floor = MIN(cf->reuse, cf->withdraw_penalty);
+  if (cf->change_penalty)
+    floor = MIN(floor, cf->change_penalty);
+  d->forget_after = -damping_delay(cf, floor * 0.5);
+  c->c.hold_import = damping_update;
+}
+
+void
+bgp_damping_stop(struct bgp_channel *c)
+{
+  c->c.hold_import = NULL;
+  rfree(c->damping->pool);
+  c->damping = NULL;
+}

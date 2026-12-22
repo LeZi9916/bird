@@ -35,7 +35,6 @@ send_path(struct channel *c, const net_addr *n, struct rte_src *src, uint pref)
 static int
 test_import(bool compact)
 {
-  bt_bird_init();
   added = changed = withdrawn = 0;
   pool *p = rp_new(&root_pool, "Import test");
   struct rtable_config cfg = {
@@ -112,7 +111,7 @@ test_import(bool compact)
 
   rfree(c.in_table->rp);
   rfree(p);
-  bt_bird_cleanup();
+  rt_prune_sources();
   return 1;
 }
 
@@ -123,7 +122,9 @@ int
 main(int argc, char **argv)
 {
   bt_init(argc, argv);
+  bt_bird_init();
   bt_test_suite(t_regular, "Deferred imports with a full import table");
   bt_test_suite(t_compact, "Deferred imports with a compact import table");
+  bt_bird_cleanup();
   return bt_exit_value();
 }
