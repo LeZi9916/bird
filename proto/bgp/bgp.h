@@ -749,6 +749,7 @@ const char *bgp_damping_validate(const struct bgp_damping_config *cf);
 void bgp_damping_start(struct bgp_channel *c);
 void bgp_damping_stop(struct bgp_channel *c);
 void bgp_damping_info(struct bgp_channel *c);
+void bgp_damping_cmd(struct proto *p, const net_addr *n, u64 path_id, bool clear);
 
 int bgp_rte_better(struct rte *, struct rte *);
 int bgp_rte_mergable(rte *pri, rte *sec);

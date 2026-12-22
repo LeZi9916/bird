@@ -34,6 +34,7 @@ Reply codes of BIRD command-line interface
 0023	Evaluation of expression
 0024	Graceful restart status report
 0025	Graceful restart ordered
+0026	BGP route flap history cleared
 
 1000	BIRD version
 1001	Interface list
@@ -63,6 +64,7 @@ Reply codes of BIRD command-line interface
 1025	Show Babel entries
 1026	Show MPLS ranges
 1028	Show RAdv interfaces
+1029	Show BGP damping history
 
 8000	Reply too long
 8001	Route not found
