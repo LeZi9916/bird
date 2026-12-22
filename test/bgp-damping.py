@@ -239,6 +239,7 @@ protocol bgp {name} {{
             check_damping(self, source, plain, observe)
             check_monitor_switch(self, source)
             check_clear_during_refresh(self, source)
+            check_policy_during_refresh(self, source)
             check_paths(self, paths)
             check_walk(self, paths)
             check_restart(self, source)
@@ -374,6 +375,32 @@ def check_clear_during_refresh(r, source):
     r.expect(main4, "BGP.med: 71")
     assert "No damping history" in r.cli("show bgp damping rfd")
     print("Manual clearing honored a rejecting filter and a pending refresh")
+
+
+def check_policy_during_refresh(r, source):
+    main = "show route table master4 protocol rfd all"
+    raw = "show route import table rfd.ipv4 all"
+    omitted = "198.51.101.0/24"
+    marker = "203.0.113.0/24"
+    source.sendall(update(omitted, 81) + refresh(1, 1) + update(marker, 82))
+    r.expect(main, "BGP.med: 82")
+
+    # The peer has confirmed only the marker. Reapply policy to the other
+    # two active paths without treating that reload as a confirmation.
+    r.write(f"filter {{ if net = {V4} then reject; bgp_local_pref = 456; accept; }}")
+    r.cli("configure")
+    result = wait_for(lambda: r.cli(main),
+                      lambda out: V4 not in out and out.count("BGP.local_pref: 456") == 2)
+    assert omitted in result and marker in result and V4 in r.cli(raw)
+    r.write()
+    r.cli("configure")
+    result = wait_for(lambda: r.cli(main), lambda out: "BGP.local_pref: 456" not in out)
+    assert V4 not in result and omitted in result
+    source.sendall(update(V4, 71) + refresh(1, 2))
+    result = wait_for(lambda: r.cli(main), lambda out: V4 in out and omitted not in out)
+    assert marker in result and omitted not in r.cli(raw)
+    assert "No damping history" in r.cli("show bgp damping rfd")
+    print("Policy reload during refresh rejected, updated and pruned stale paths correctly")
 
 
 def check_paths(r, sock):

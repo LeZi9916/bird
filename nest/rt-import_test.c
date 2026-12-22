@@ -107,6 +107,21 @@ test_import(bool compact)
   c.in_limit = (struct channel_limit) {};
   bt_assert(rt_reload_channel(&c) && (main->rt_count == 1));
 
+  /* A reload must still enforce policy on an active stale path. Only
+   * an UPDATE can confirm it or restore it after rejection. */
+  rt_refresh_begin(main, &c);
+  rt_refresh_begin(c.in_table, &c);
+  bt_assert(rt_reload_channel(&c));
+  bt_assert(net_find(main, n)->routes->flags & REF_STALE);
+  c.in_filter = FILTER_REJECT;
+  bt_assert(rt_reload_channel(&c) && !main->rt_count);
+  c.in_filter = FILTER_ACCEPT;
+  bt_assert(rt_reload_channel(&c) && !main->rt_count);
+  send_path(&c, n, src, 104);
+  bt_assert((main->rt_count == 1) && !(net_find(main, n)->routes->flags & REF_STALE));
+  rt_prune_sync(c.in_table, 0);
+  bt_assert(c.in_table->rt_count == 1);
+
   /* Do not resurrect a stale or withdrawn path. */
   send_path(&c, n, src, 107);
   rt_refresh_begin(c.in_table, &c);

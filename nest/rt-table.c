@@ -1357,9 +1357,10 @@ rte_recalculate(struct channel *c, net *net, rte *new, struct rte_src *src)
 
 	  if (new && rte_same(old, new))
 	    {
-	      /* No changes, ignore the new route and refresh the old one */
-
-	      old->flags &= ~(REF_STALE | REF_DISCARD | REF_MODIFY);
+	      /* An unchanged peer update confirms the old path. A local
+	       * reload of the stale import table entry cannot confirm it. */
+	      if (!(new->flags & REF_STALE))
+		old->flags &= ~(REF_STALE | REF_DISCARD | REF_MODIFY);
 
 	      if (!rte_is_filtered(new))
 		{
@@ -3658,23 +3659,29 @@ drop_withdraw:
 static void
 rt_reload_route(struct channel *c, rte *r)
 {
-  if (r->flags & REF_HELD)
+  if (r->flags & (REF_HELD | REF_DISCARD))
     return;
 
-  /* A delayed route may have outlived its original next hop resolution.
-   * Do not revive a stale path in the middle of a refresh cycle. */
-  rte *new = NULL;
-  if (c->hold_import)
+  /* During enhanced refresh, reapply policy to paths still in use.
+   * A previously held or rejected path needs confirmation from the peer
+   * before it can become usable again. */
+  if (r->flags & REF_STALE)
   {
-    if (r->flags & (REF_STALE | REF_DISCARD))
+    net *nn = net_find(c->table, r->net->n.addr);
+    rte *old = nn ? rte_find(nn, r->src) : NULL;
+    if (!rte_is_valid(old) || (old->sender != c))
       return;
-
-    new = rt_next_hop_update_rte(c->table, r);
-    if (new)
-      new->flags = 0;
   }
 
-  rte_update2(c, r->net->n.addr, new ?: rte_do_cow(r), r->src);
+  /* A delayed route may have outlived its original next hop resolution. */
+  rte *new = NULL;
+  if (c->hold_import)
+    new = rt_next_hop_update_rte(c->table, r);
+
+  if (!new)
+    new = rte_do_cow(r);
+  new->flags = r->flags & REF_STALE;
+  rte_update2(c, r->net->n.addr, new, r->src);
 }
 
 /* Change a hold without an UPDATE from the peer. Look up the current
