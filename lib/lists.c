@@ -37,9 +37,11 @@ check_list(list *l, node *n)
     ASSERT_DIE(n);
     ASSERT_DIE(n->prev);
 
-    do { n = n->prev; } while (n->prev);
+    node *head = n->prev;
+    while (head->prev)
+      head = head->prev;
 
-    l = SKIP_BACK(list, head_node, n);
+    l = SKIP_BACK(list, head_node, head);
   }
 
   int seen = 0;
@@ -120,7 +122,6 @@ add_head(list *l, node *n)
 LIST_INLINE void
 insert_node(node *n, node *after)
 {
-  EXPENSIVE_CHECK(check_list(l, after));
   ASSUME(n->prev == NULL);
   ASSUME(n->next == NULL);
 
@@ -130,6 +131,8 @@ insert_node(node *n, node *after)
   n->prev = after;
   after->next = n;
   z->prev = n;
+
+  EXPENSIVE_CHECK(check_list(NULL, n));
 }
 
 /**
