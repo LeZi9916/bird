@@ -350,21 +350,31 @@ t_burst(void)
   bt_assert(!channel.c.table->rt_count && (timers_count(&main_timeloop) == 1));
   advance(20 S);
   bt_assert(channel.c.table->rt_count && (channel.c.table->rt_count < 2048));
+  bt_assert(!EMPTY_LIST(global_work_list) && !timers_count(&main_timeloop));
 
   /* A new UPDATE may arrive before its elapsed timer is serviced. */
   for (uint i = 1; i <= 2048; i += 2)
     announce(i, 0, 4);
 
+  /* The rest of this burst should drain without advancing the clock. */
   for (uint i = 0; i < 64; i++)
-    advance(1 MS);
+    ev_run_list(&global_work_list);
 
-  bt_assert(channel.c.table->rt_count == 2048);
+  bt_assert(EMPTY_LIST(global_work_list) && (channel.c.table->rt_count == 2048));
   for (uint i = 1; i <= 2048; i++)
     bt_assert(route_med(i, 0) == ((i & 1) ? 4 : 3));
 
+  advance(10 S);
   for (uint i = 0; i < 64; i++)
-    advance(1 S);
-  bt_assert(!timers_count(&main_timeloop));
+    ev_run_list(&global_work_list);
+  /* Replacements at reuse earned another 500, extending their history
+   * by one half-life. */
+  bt_assert(EMPTY_LIST(global_work_list) && (timers_count(&main_timeloop) == 1));
+  bt_assert(tm_remains(timers_first(&main_timeloop)) == 10 S);
+  advance(10 S);
+  for (uint i = 0; i < 64; i++)
+    ev_run_list(&global_work_list);
+  bt_assert(EMPTY_LIST(global_work_list) && !timers_count(&main_timeloop));
   cleanup();
   return 1;
 }

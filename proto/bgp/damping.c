@@ -50,7 +50,7 @@ struct bgp_damping {
   list entries, readers;
   BUFFER(struct damping_entry *) heap;
   timer *timer;
-  event *rescan_event;
+  event *work;
   struct damping_entry *rescan;
   btime forget_after;
   uint suppressed;
@@ -156,7 +156,12 @@ damping_arm(struct bgp_damping *d, btime now)
   if (!d->history.count)
     tm_stop(d->timer);
   else if (d->heap.data[1]->due <= now)
-    tm_set_min(d->timer, now + 1 MS);
+  {
+    /* Yield between batches without adding a poll timeout to every batch.
+     * timers_fire() would run a timer rearmed for now in the same loop. */
+    tm_stop(d->timer);
+    ev_schedule_work(d->work);
+  }
   else
     tm_set(d->timer, d->heap.data[1]->due);
 }
@@ -202,11 +207,8 @@ damping_expire(struct bgp_damping *d, struct damping_entry *h, btime now, bool r
 }
 
 static void
-damping_timeout(timer *t)
+damping_expire_due(struct bgp_damping *d, btime now)
 {
-  struct bgp_damping *d = t->data;
-  btime now = current_time();
-
   for (uint i = 0; (i < DAMPING_BATCH) && d->history.count; i++)
   {
     struct damping_entry *h = d->heap.data[1];
@@ -216,8 +218,13 @@ damping_timeout(timer *t)
     damping_expire(d, h, now, true);
   }
 
-  /* Yield to the main loop even if a whole feed becomes reusable at once. */
   damping_arm(d, now);
+}
+
+static void
+damping_timeout(timer *t)
+{
+  damping_expire_due(t->data, current_time());
 }
 
 static bool
@@ -227,7 +234,8 @@ damping_update(struct channel *C, const net_addr *n, struct rte_src *src,
   struct bgp_channel *c = (void *) C;
   const struct bgp_damping_config *cf = &c->cf->damping;
   struct bgp_damping *d = c->damping;
-  if (!old && !d->history.count)
+  /* A fresh announcement can only inherit an existing suppression. */
+  if (!old && !d->suppressed)
     return false;
 
   u32 id = src->private_id;
@@ -293,16 +301,21 @@ damping_update(struct channel *C, const net_addr *n, struct rte_src *src,
   return h && h->suppressed && !cf->monitor;
 }
 
-/* Switching modes leaves penalties, deadlines and the BGP session intact.
- * Walk history entries in batches. Updates during the walk already use
- * the new mode. */
+/* Share one work event between a backlog of elapsed deadlines and a mode
+ * change. Give each its own budget so neither can starve the other. */
 static void
-damping_rescan(void *data)
+damping_work(void *data)
 {
   struct bgp_damping *d = data;
-  bool hold = !d->channel->cf->damping.monitor;
   btime now = current_time();
+  if (d->history.count && (d->heap.data[1]->due <= now))
+    damping_expire_due(d, now);
 
+  if (!d->rescan)
+    return;
+
+  /* Mode changes preserve history. New arrivals use the new mode already. */
+  bool hold = !d->channel->cf->damping.monitor;
   for (uint i = 0; (i < DAMPING_BATCH) && NODE_VALID(d->rescan); i++)
   {
     struct damping_entry *h = d->rescan;
@@ -312,7 +325,7 @@ damping_rescan(void *data)
   }
 
   if (NODE_VALID(d->rescan))
-    ev_schedule_work(d->rescan_event);
+    ev_schedule_work(d->work);
   else
     d->rescan = NULL;
 }
@@ -333,7 +346,7 @@ bgp_damping_reconfigure(struct bgp_channel *c, const struct bgp_damping_config *
   if (changed && d && d->suppressed)
   {
     d->rescan = HEAD(d->entries);
-    ev_schedule_work(d->rescan_event);
+    ev_schedule_work(d->work);
   }
 
   return true;
@@ -354,7 +367,7 @@ bgp_damping_start(struct bgp_channel *c)
   BUFFER_INIT(d->heap, p, 16);
   BUFFER_PUSH(d->heap) = NULL;
   d->timer = tm_new_init(p, damping_timeout, d, 0, 0);
-  d->rescan_event = ev_new_init(p, damping_rescan, d);
+  d->work = ev_new_init(p, damping_work, d);
 
   /* Forget at half the reuse threshold or half the smallest nonzero
    * increment, so that even small configured penalties can accumulate. */
