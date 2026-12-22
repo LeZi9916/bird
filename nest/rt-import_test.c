@@ -66,16 +66,28 @@ test_import(bool compact)
   rt_prune_sync(c.in_table, 0);
   bt_assert(!main->rt_count && (added == 1) && (changed == 2) && !withdrawn);
 
-  rt_release_import(&c, n, src);
+  rt_set_import_hold(&c, n, src, false);
   bt_assert(main->rt_count == 1);
   bt_assert(net_find(main, n)->routes->attrs->pref == 102);
-  rt_release_import(&c, n, src);
+  rt_set_import_hold(&c, n, src, false);
   bt_assert(c.stats.imp_updates_accepted == 2);
+
+  /* Switch a live path between monitoring and enforcement without new
+   * peer updates. Neither a duplicate nor a policy reload can bypass it. */
+  uint withdrawals = c.stats.imp_withdraws_received;
+  rt_set_import_hold(&c, n, src, true);
+  rt_set_import_hold(&c, n, src, true);
+  send_path(&c, n, src, 102);
+  bt_assert(rt_reload_channel(&c) && !main->rt_count && (c.in_table->rt_count == 1));
+  bt_assert(c.stats.imp_withdraws_received == withdrawals + 1);
+  rt_set_import_hold(&c, n, src, false);
+  bt_assert((main->rt_count == 1) && (net_find(main, n)->routes->attrs->pref == 102));
+  bt_assert((added == 1) && (changed == 2) && !withdrawn);
 
   /* A deferred path is subject to the policy in effect at release. */
   send_path(&c, n, src, 103);
   c.in_filter = FILTER_REJECT;
-  rt_release_import(&c, n, src);
+  rt_set_import_hold(&c, n, src, false);
   bt_assert(!main->rt_count && (c.stats.imp_updates_filtered == 1));
   c.in_filter = FILTER_ACCEPT;
   bt_assert(rt_reload_channel(&c) && (main->rt_count == 1));
@@ -83,15 +95,15 @@ test_import(bool compact)
   /* Do not resurrect a stale or withdrawn path. */
   send_path(&c, n, src, 104);
   rt_refresh_begin(c.in_table, &c);
-  rt_release_import(&c, n, src);
+  rt_set_import_hold(&c, n, src, false);
   bt_assert(!main->rt_count);
   rt_prune_sync(c.in_table, 0);
-  rt_release_import(&c, n, src);
+  rt_set_import_hold(&c, n, src, false);
   bt_assert(!main->rt_count && !c.in_table->rt_count);
   send_path(&c, n, src, 105);
   send_path(&c, n, src, 0);
   send_path(&c, n, src, 0);
-  rt_release_import(&c, n, src);
+  rt_set_import_hold(&c, n, src, false);
   bt_assert(!main->rt_count && !c.in_table->rt_count && (withdrawn == 1));
   bt_assert(!src->uc);
 
@@ -99,7 +111,7 @@ test_import(bool compact)
   struct hostentry he = { .dest = RTD_UNREACHABLE };
   rta a = { .source = RTS_BGP, .dest = RTD_BLACKHOLE, .pref = 106, .hostentry = &he };
   rte_update3(&c, n, rte_get_temp(rta_lookup(&a), src), src);
-  rt_release_import(&c, n, src);
+  rt_set_import_hold(&c, n, src, false);
   bt_assert(net_find(main, n)->routes->attrs->dest == RTD_UNREACHABLE);
   send_path(&c, n, src, 0);
   bt_assert(!he.uc && !src->uc);

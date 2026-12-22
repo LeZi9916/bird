@@ -165,7 +165,7 @@ damping_release(struct bgp_damping *d, struct damping_entry *h)
 
   struct rte_src *src = rt_find_source(c->c.proto, h->path_id);
   if (src)
-    rt_release_import(&c->c, &h->net, src);
+    rt_set_import_hold(&c->c, &h->net, src, false);
 }
 
 /* If a new UPDATE beats the timer, it will submit the new path itself.

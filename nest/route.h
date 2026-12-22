@@ -359,7 +359,7 @@ void rte_readers_update(rte *old, rte *next);
 int rt_feed_channel(struct channel *c);
 void rt_feed_channel_abort(struct channel *c);
 int rte_update_in(struct channel *c, const net_addr *n, rte *new, struct rte_src *src);
-void rt_release_import(struct channel *c, const net_addr *n, struct rte_src *src);
+void rt_set_import_hold(struct channel *c, const net_addr *n, struct rte_src *src, bool hold);
 int rt_reload_channel(struct channel *c);
 void rt_reload_channel_abort(struct channel *c);
 void rt_prune_export_maps(rtable *t, u32 id);

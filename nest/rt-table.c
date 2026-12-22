@@ -3677,38 +3677,59 @@ rt_reload_route(struct channel *c, rte *r)
   rte_update2(c, r->net->n.addr, new ?: rte_do_cow(r), r->src);
 }
 
-/* Look up the current pre-policy path, not a saved copy. It might have
- * changed, been withdrawn, or disappeared at the end of a refresh. */
+/* Change a hold without an UPDATE from the peer. Look up the current
+ * pre-policy path as it may have changed or disappeared in the meantime.
+ * Only the main table should see a change, pre-policy readers already
+ * have the route. */
 void
-rt_release_import(struct channel *c, const net_addr *n, struct rte_src *src)
+rt_set_import_hold(struct channel *c, const net_addr *n, struct rte_src *src, bool hold)
 {
   rtable *tab = c->in_table;
+  u32 prefix = 0, id = 0;
+  rte *r = NULL;
+  byte *flags;
+
   if (tab->compact)
   {
-    u32 prefix = rt_compact_prefix(tab, n);
+    prefix = rt_compact_prefix(tab, n);
     u32 *pos = rt_compact_find(tab, prefix, src);
     if (!pos || !*pos)
       return;
 
-    struct rt_compact_route *r = rt_compact_entry(tab, *pos);
-    if (!(r->flags & REF_HELD))
-      return;
-
-    r->flags &= ~REF_HELD;
-    struct rt_compact_view view;
-    rt_compact_view(tab, prefix, *pos, &view);
-    rt_reload_route(c, &view.route);
+    id = *pos;
+    flags = &rt_compact_entry(tab, id)->flags;
   }
   else
   {
     net *nn = net_find(tab, n);
-    rte *r = nn ? rte_find(nn, src) : NULL;
-    if (r && (r->flags & REF_HELD))
-    {
-      r->flags &= ~REF_HELD;
-      rt_reload_route(c, r);
-    }
+    r = nn ? rte_find(nn, src) : NULL;
+    if (!r)
+      return;
+
+    flags = &r->flags;
   }
+
+  if (hold == !!(*flags & REF_HELD))
+    return;
+
+  if (hold)
+  {
+    *flags |= REF_HELD;
+    net *nn = net_find(c->table, n);
+    if (nn && rte_find(nn, src))
+      rte_update2(c, n, NULL, src);
+    return;
+  }
+
+  *flags &= ~REF_HELD;
+  struct rt_compact_view view;
+  if (tab->compact)
+  {
+    rt_compact_view(tab, prefix, id, &view);
+    r = &view.route;
+  }
+
+  rt_reload_route(c, r);
 }
 
 static int
