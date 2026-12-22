@@ -237,6 +237,65 @@ t_monitor(void)
 }
 
 static int
+t_reconfigure(void)
+{
+  struct bgp_damping_config cf = short_config();
+  cf.withdraw_penalty = cf.suppress;
+  setup(cf);
+  for (uint i = 1; i <= 512; i++)
+  {
+    announce(i, 0, 1);
+    withdraw(i, 0);
+    announce(i, 0, 2);
+  }
+  bt_assert(!channel.c.table->rt_count);
+
+  /* A second mode change can overtake an unfinished scan. */
+  cf.monitor = true;
+  bt_assert(bgp_damping_reconfigure(&channel, &cf));
+  config_bgp.damping = cf;
+  bt_assert(ev_run_list(&global_work_list));
+  bt_assert(channel.c.table->rt_count && (channel.c.table->rt_count < 512));
+  cf.monitor = false;
+  bt_assert(bgp_damping_reconfigure(&channel, &cf));
+  config_bgp.damping = cf;
+  for (uint i = 0; i < 8; i++)
+    ev_run_list(&global_work_list);
+  bt_assert(EMPTY_LIST(global_work_list) && !channel.c.table->rt_count);
+
+  /* Some holds expire and their history is freed before we visit them.
+   * The timer and rescan must release each current path exactly once. */
+  cf.monitor = true;
+  bt_assert(bgp_damping_reconfigure(&channel, &cf));
+  config_bgp.damping = cf;
+  uint before = channel.c.stats.imp_updates_received;
+  advance(40 S);
+  for (uint i = 0; i < 8; i++)
+  {
+    ev_run_list(&global_work_list);
+    advance(1 MS);
+  }
+  bt_assert(EMPTY_LIST(global_work_list) && !timers_count(&main_timeloop));
+  bt_assert(channel.c.table->rt_count == 512);
+  bt_assert(channel.c.stats.imp_updates_received == before + 512);
+
+  /* A parameter change still requires restart. Teardown must unlink
+   * queued work before discarding its history. */
+  cf.half_life++;
+  bt_assert(!bgp_damping_reconfigure(&channel, &cf));
+  cf.half_life--;
+  withdraw(1, 0);
+  announce(1, 0, 3);
+  cf.monitor = false;
+  bt_assert(bgp_damping_reconfigure(&channel, &cf));
+  config_bgp.damping = cf;
+  bt_assert(!EMPTY_LIST(global_work_list));
+  cleanup();
+  bt_assert(EMPTY_LIST(global_work_list));
+  return 1;
+}
+
+static int
 t_burst(void)
 {
   setup(short_config());
@@ -276,12 +335,15 @@ main(int argc, char **argv)
 {
   bt_init(argc, argv);
   bt_bird_init();
+  config = config_alloc("");		/* Work-list event logging needs a config */
   bt_test_suite(t_config, "Damping configuration and reachable thresholds");
   bt_test_suite(t_decay, "Exponential decay, hysteresis, duplicates and ADD-PATH isolation");
   bt_test_suite(t_cap, "Maximum suppression, residual penalties and withdrawn paths");
   bt_test_suite(t_limit, "History bounds and withdrawal-only damping");
   bt_test_suite(t_monitor, "Monitor mode never holds or replays routes");
+  bt_test_suite(t_reconfigure, "Changing monitor mode during expiry, rescan and shutdown");
   bt_test_suite(t_burst, "Bounded timer batches and late updates");
+  config_free(config);
   bt_bird_cleanup();
   return bt_exit_value();
 }

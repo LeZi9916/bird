@@ -148,12 +148,13 @@ protocol bgp {name} {{
 }}
 """
 
-    def write(self, policy="all"):
+    def write(self, policy="all", monitor=False):
+        options = OPTIONS + (" monitor on;" if monitor else "")
         v6 = "ipv6 { next hop address 2001:db8::9; import all; export none; import table on;" \
-             " damping { " + OPTIONS + " change penalty 1000; }; };"
+             " damping { " + options + " change penalty 1000; }; };"
         self.config.write_text(
             "router id 192.0.2.9;\nlog stderr all;\nprotocol device {}\n"
-            + self.session("rfd", DAMPING, policy, v6)
+            + self.session("rfd", "damping { " + options + " };", policy, v6)
             + self.session("plain", "")
             + self.session("observe", "damping { " + OPTIONS + " monitor on; limit 1; };")
             + self.session("multipath", "add paths rx; " + DAMPING)
@@ -233,6 +234,7 @@ protocol bgp {name} {{
             for name in self.ports:
                 self.expect(f"show protocols {name}", "Established")
             check_damping(self, source, plain, observe)
+            check_monitor_switch(self, source)
             check_paths(self, paths)
             check_walk(self, paths)
             check_restart(self, source)
@@ -305,6 +307,38 @@ def check_damping(r, source, plain, observe):
     wait_for(lambda: r.cli(show), lambda out: V6 not in out and OTHER6 not in out, 4)
     assert V6 not in r.cli(main6) and OTHER6 not in r.cli(main6)
     print(f"Dual-stack suppression, policy reload, refresh, latest path reuse ({elapsed:.3f}s) passed")
+
+
+def check_monitor_switch(r, source):
+    show = "show bgp damping rfd"
+    main4 = "show route table master4 protocol rfd all"
+    main6 = "show route table master6 protocol rfd all"
+    source.sendall((update(V4) + update(V4, 61)) * 3 + (update(V6) + update(V6, 62)) * 3)
+    r.expect("show route import table rfd.ipv6 all", "BGP.med: 62")
+    assert r.cli(show).count("suppressed") == 2
+    assert V4 not in r.cli(main4) and V6 not in r.cli(main6)
+
+    # Both modes use the same penalty history. No new UPDATE or session
+    # establishment is needed to apply the new mode in either direction.
+    r.write(monitor=True)
+    r.cli("configure")
+    assert r.cli(show).count("would suppress") == 2
+    r.expect(main4, "BGP.med: 61")
+    r.expect(main6, "BGP.med: 62")
+    r.write()
+    r.cli("configure")
+    wait_for(lambda: r.cli(main4), lambda out: V4 not in out)
+    wait_for(lambda: r.cli(main6), lambda out: V6 not in out)
+    result = r.cli(show)
+    assert "would suppress" not in result and result.count("suppressed") == 2
+    source.sendall(update(V6, 63))
+    r.expect("show route import table rfd.ipv6 all", "BGP.med: 63")
+    assert V6 not in r.cli(main6)
+    for prefix in (V4, V6):
+        assert "Cleared 1" in r.cli("clear bgp damping rfd " + prefix)
+    r.expect(main4, "BGP.med: 61")
+    r.expect(main6, "BGP.med: 63")
+    print("Live monitoring changes preserved both histories and the original TCP session")
 
 
 def check_paths(r, sock):

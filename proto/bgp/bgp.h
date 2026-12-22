@@ -746,6 +746,7 @@ int bgp_pace_retry(struct bgp_channel *c);
 /* damping.c */
 extern const struct bgp_damping_config bgp_damping_defaults;
 const char *bgp_damping_validate(const struct bgp_damping_config *cf);
+bool bgp_damping_reconfigure(struct bgp_channel *c, const struct bgp_damping_config *cf);
 void bgp_damping_start(struct bgp_channel *c);
 void bgp_damping_stop(struct bgp_channel *c);
 void bgp_damping_info(struct bgp_channel *c);

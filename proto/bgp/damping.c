@@ -50,6 +50,8 @@ struct bgp_damping {
   list entries, readers;
   BUFFER(struct damping_entry *) heap;
   timer *timer;
+  event *rescan_event;
+  struct damping_entry *rescan;
   btime forget_after;
   uint suppressed;
   u64 suppressions, skipped;
@@ -132,6 +134,9 @@ damping_schedule(struct bgp_damping *d, struct damping_entry *h, btime due)
 static void
 damping_remove(struct bgp_damping *d, struct damping_entry *h)
 {
+  if (d->rescan == h)
+    d->rescan = NODE_NEXT(h);
+
   struct damping_reader *r;
   WALK_LIST(r, d->readers)
     if (r->position == h)
@@ -157,15 +162,20 @@ damping_arm(struct bgp_damping *d, btime now)
 }
 
 static void
-damping_release(struct bgp_damping *d, struct damping_entry *h)
+damping_set_hold(struct bgp_damping *d, struct damping_entry *h, bool hold)
 {
   struct bgp_channel *c = d->channel;
-  if (c->cf->damping.monitor || (c->c.channel_state != CS_UP))
+  if (c->c.channel_state != CS_UP)
+    return;
+
+  /* An expiry or manual clear can race a switch to monitor mode. Finish
+   * releasing any old hold even if the rescan has not reached it yet. */
+  if (c->cf->damping.monitor && !d->rescan)
     return;
 
   struct rte_src *src = rt_find_source(c->c.proto, h->path_id);
   if (src)
-    rt_set_import_hold(&c->c, &h->net, src, false);
+    rt_set_import_hold(&c->c, &h->net, src, hold);
 }
 
 /* If a new UPDATE beats the timer, it will submit the new path itself.
@@ -178,7 +188,7 @@ damping_expire(struct bgp_damping *d, struct damping_entry *h, btime now, bool r
     h->suppressed = false;
     d->suppressed--;
     if (release)
-      damping_release(d, h);
+      damping_set_hold(d, h, false);
 
     if (h->due + d->forget_after > now)
     {
@@ -283,6 +293,52 @@ damping_update(struct channel *C, const net_addr *n, struct rte_src *src,
   return h && h->suppressed && !cf->monitor;
 }
 
+/* Switching modes leaves penalties, deadlines and the BGP session intact.
+ * Walk history entries in batches. Updates during the walk already use
+ * the new mode. */
+static void
+damping_rescan(void *data)
+{
+  struct bgp_damping *d = data;
+  bool hold = !d->channel->cf->damping.monitor;
+  btime now = current_time();
+
+  for (uint i = 0; (i < DAMPING_BATCH) && NODE_VALID(d->rescan); i++)
+  {
+    struct damping_entry *h = d->rescan;
+    d->rescan = NODE_NEXT(h);
+    if (h->suppressed && (!hold || (h->due > now)))
+      damping_set_hold(d, h, hold);
+  }
+
+  if (NODE_VALID(d->rescan))
+    ev_schedule_work(d->rescan_event);
+  else
+    d->rescan = NULL;
+}
+
+bool
+bgp_damping_reconfigure(struct bgp_channel *c, const struct bgp_damping_config *cf)
+{
+  struct bgp_damping_config old = c->cf->damping;
+  if (!old.enabled && !cf->enabled)
+    return true;
+
+  bool changed = old.monitor != cf->monitor;
+  old.monitor = cf->monitor;
+  if (memcmp(&old, cf, sizeof(old)))
+    return false;
+
+  struct bgp_damping *d = c->damping;
+  if (changed && d && d->suppressed)
+  {
+    d->rescan = HEAD(d->entries);
+    ev_schedule_work(d->rescan_event);
+  }
+
+  return true;
+}
+
 void
 bgp_damping_start(struct bgp_channel *c)
 {
@@ -298,6 +354,7 @@ bgp_damping_start(struct bgp_channel *c)
   BUFFER_INIT(d->heap, p, 16);
   BUFFER_PUSH(d->heap) = NULL;
   d->timer = tm_new_init(p, damping_timeout, d, 0, 0);
+  d->rescan_event = ev_new_init(p, damping_rescan, d);
 
   /* Forget at half the reuse threshold or half the smallest nonzero
    * increment, so that even small configured penalties can accumulate. */
@@ -353,7 +410,7 @@ damping_apply(cli *cli, struct damping_query *q, struct bgp_damping *d, struct d
     if (h->suppressed)
     {
       d->suppressed--;
-      damping_release(d, h);
+      damping_set_hold(d, h, false);
     }
     damping_remove(d, h);
     damping_arm(d, current_time());

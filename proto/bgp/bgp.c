@@ -3288,7 +3288,6 @@ bgp_channel_reconfigure(struct channel *C, struct channel_config *CC, int *impor
       (new->ext_next_hop != old->ext_next_hop) ||
       (new->add_path != old->add_path) ||
       (new->export_pacing != old->export_pacing) ||
-      memcmp(&new->damping, &old->damping, sizeof(new->damping)) ||
       (new->import_table != old->import_table) ||
       (new->export_table != old->export_table) ||
       (TABLE(new, igp_table_ip4) != TABLE(old, igp_table_ip4)) ||
@@ -3338,6 +3337,9 @@ bgp_channel_reconfigure(struct channel *C, struct channel_config *CC, int *impor
       (new->aigp != old->aigp) ||
       (new->aigp_originate != old->aigp_originate))
     *export_changed = 1;
+
+  if (!bgp_damping_reconfigure(c, &new->damping))
+    return 0;
 
   c->cf = new;
   return 1;
