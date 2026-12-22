@@ -1950,7 +1950,7 @@ static int
 nl_write_message(struct nlmsghdr *msg, btime deadline)
 {
   static struct nl_sock nl = { .fd = -1 };
-  static byte rx[NL_RX_SIZE];
+  static _Alignas(struct nlmsghdr) byte rx[NL_RX_SIZE];
 
   if (nl.fd < 0)
   {
@@ -2573,7 +2573,7 @@ struct nl_route_dump {
   int af;
   uint table;
   bool had_data;
-  byte rx[NL_RX_SIZE];
+  _Alignas(struct nlmsghdr) byte rx[NL_RX_SIZE];
 };
 
 struct nl_route_batch {
