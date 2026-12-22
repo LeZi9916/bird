@@ -104,6 +104,29 @@ test_import(bool compact)
   send_path(&c, n, src, 0);
   bt_assert(!he.uc && !src->uc);
 
+  /* Finish an enhanced refresh in the middle of a multi-batch reload. */
+  for (uint i = 0; i < 130; i++)
+  {
+    net_addr_ip4 addr = NET_ADDR_IP4(ip4_build(198, 51, 100, i), 32);
+    send_path(&c, (const net_addr *) &addr, src, 110);
+  }
+  rt_refresh_begin(c.in_table, &c);
+  bt_assert(!rt_reload_channel(&c) && c.reload_active);
+
+  /* Simulate a pre-policy consumer which has seen the first path. */
+  struct channel observer = {};
+  bmap_init(&observer.export_map, p, 64);
+  bmap_set(&observer.export_map, 1);
+  observer.stats.exp_routes = 1;
+  add_tail(&c.in_table->channels, &observer.table_node);
+  rt_prune_sync(c.in_table, 0);
+  bt_assert(!observer.stats.exp_routes && !bmap_test(&observer.export_map, 1));
+  rem_node(&observer.table_node);
+  bmap_free(&observer.export_map);
+  bt_assert(!c.reload_next_rte && !c.in_table->rt_count && !src->uc);
+  bt_assert(hmap_first_zero(&c.in_table->id_map) == 1);
+  bt_assert(rt_reload_channel(&c) && !c.reload_active);
+
   /* Rejected input never reaches the hook. */
   c.rx_limit = (struct channel_limit) { .action = PLA_BLOCK, .state = PLS_BLOCKED };
   uint before = added;

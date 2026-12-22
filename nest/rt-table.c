@@ -3804,6 +3804,21 @@ rt_reload_channel_abort(struct channel *c)
   }
 }
 
+/* Synchronous import-table pruning skips normal withdrawal processing.
+ * Forget the old ID on pre-policy consumers before it can be reused. */
+void
+rt_prune_export_maps(rtable *t, u32 id)
+{
+  struct channel *c;
+  node *n;
+  WALK_LIST2(c, n, t->channels, table_node)
+    if (bmap_test(&c->export_map, id))
+    {
+      bmap_clear(&c->export_map, id);
+      c->stats.exp_routes--;
+    }
+}
+
 void
 rt_prune_sync(rtable *t, int all)
 {
@@ -3826,6 +3841,15 @@ again:
     {
       if (all || (e->flags & (REF_STALE | REF_DISCARD)))
       {
+	struct channel *c = e->sender;
+	if (c->in_table == t)
+	{
+	  if (c->reload_next_rte == e)
+	    c->reload_next_rte = e->next;
+	  rt_prune_export_maps(t, e->id);
+	  hmap_clear(&t->id_map, e->id);
+	}
+
 	if (route_readers)
 	  rte_readers_update(e, e->next);
 	*ee = e->next;
