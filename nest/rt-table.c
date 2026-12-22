@@ -1697,6 +1697,14 @@ rte_update2(struct channel *c, const net_addr *n, rte *new, struct rte_src *src)
       new->sender = c;
 
       stats->imp_updates_received++;
+      if (new->flags & REF_HELD)
+	{
+	  /* A held replacement must also remove the previously usable path. */
+	  stats->imp_updates_ignored++;
+	  rte_trace_in(D_FILTERS, c, new, "held");
+	  goto drop;
+	}
+
       if (!rte_validate(new))
 	{
 	  rte_trace_in(D_FILTERS, c, new, "invalid");
@@ -3403,6 +3411,18 @@ rt_feed_channel_abort(struct channel *c)
  *	Import table
  */
 
+/* Call only after checking for duplicates and enforcing the receive limit. */
+static inline void
+rt_check_import(struct channel *c, const net_addr *n, struct rte_src *src, const rta *old, rte *new)
+{
+  if (!c->hold_import)
+    return;
+
+  bool hold = c->hold_import(c, n, src, old, new ? new->attrs : NULL);
+  if (hold && new)
+    new->flags |= REF_HELD;
+}
+
 static int
 rte_update_in_compact(struct channel *c, const net_addr *addr, rte *new, struct rte_src *src)
 {
@@ -3432,11 +3452,14 @@ rte_update_in_compact(struct channel *c, const net_addr *addr, rte *new, struct 
       if (entry->flags & (REF_STALE | REF_DISCARD | REF_MODIFY))
       {
 	entry->flags &= ~(REF_STALE | REF_DISCARD | REF_MODIFY);
+	if (entry->flags & REF_HELD)
+	  goto ignore;
 	return 1;
       }
       goto ignore;
     }
 
+    rt_check_import(c, addr, src, entry->attrs, new);
     if (notify)
       rt_compact_view(tab, prefix, id, &before);
 
@@ -3483,6 +3506,7 @@ rte_update_in_compact(struct channel *c, const net_addr *addr, rte *new, struct 
     }
   }
 
+  rt_check_import(c, addr, src, NULL, new);
   id = rt_compact_insert(tab, prefix, pos, new);
   if (notify)
   {
@@ -3534,7 +3558,8 @@ rte_update_in(struct channel *c, const net_addr *n, rte *new, struct rte_src *sr
 	if (old->flags & (REF_STALE | REF_DISCARD | REF_MODIFY))
 	{
 	  old->flags &= ~(REF_STALE | REF_DISCARD | REF_MODIFY);
-
+	  if (old->flags & REF_HELD)
+	    goto drop_update;
 	  return 1;
 	}
 
@@ -3572,11 +3597,12 @@ rte_update_in(struct channel *c, const net_addr *n, rte *new, struct rte_src *sr
     }
   }
 
+  rt_check_import(c, n, src, old ? old->attrs : NULL, new);
   if (new)
   {
     /* Insert the new rte */
     rte *e = rte_do_cow(new);
-    e->flags |= REF_COW;
+    e->flags |= REF_COW | (new->flags & REF_HELD);
     e->net = net;
     e->sender = c;
     e->lastmod = current_time();
@@ -3624,6 +3650,62 @@ drop_withdraw:
   return 0;
 }
 
+static void
+rt_reload_route(struct channel *c, rte *r)
+{
+  if (r->flags & REF_HELD)
+    return;
+
+  /* A delayed route may have outlived its original next hop resolution.
+   * Do not revive a stale path in the middle of a refresh cycle. */
+  rte *new = NULL;
+  if (c->hold_import)
+  {
+    if (r->flags & (REF_STALE | REF_DISCARD))
+      return;
+
+    new = rt_next_hop_update_rte(c->table, r);
+    if (new)
+      new->flags = 0;
+  }
+
+  rte_update2(c, r->net->n.addr, new ?: rte_do_cow(r), r->src);
+}
+
+/* Look up the current pre-policy path, not a saved copy. It might have
+ * changed, been withdrawn, or disappeared at the end of a refresh. */
+void
+rt_release_import(struct channel *c, const net_addr *n, struct rte_src *src)
+{
+  rtable *tab = c->in_table;
+  if (tab->compact)
+  {
+    u32 prefix = rt_compact_prefix(tab, n);
+    u32 *pos = rt_compact_find(tab, prefix, src);
+    if (!pos || !*pos)
+      return;
+
+    struct rt_compact_route *r = rt_compact_entry(tab, *pos);
+    if (!(r->flags & REF_HELD))
+      return;
+
+    r->flags &= ~REF_HELD;
+    struct rt_compact_view view;
+    rt_compact_view(tab, prefix, *pos, &view);
+    rt_reload_route(c, &view.route);
+  }
+  else
+  {
+    net *nn = net_find(tab, n);
+    rte *r = nn ? rte_find(nn, src) : NULL;
+    if (r && (r->flags & REF_HELD))
+    {
+      r->flags &= ~REF_HELD;
+      rt_reload_route(c, r);
+    }
+  }
+}
+
 static int
 rt_reload_compact(struct channel *c)
 {
@@ -3647,7 +3729,7 @@ rt_reload_compact(struct channel *c)
     }
     struct rt_compact_view view;
     rt_compact_view(tab, prefix, id, &view);
-    rte_update2(c, view.network.n.addr, rte_do_cow(&view.route), view.route.src);
+    rt_reload_route(c, &view.route);
   }
   return 0;
 }
@@ -3681,7 +3763,7 @@ rt_reload_channel(struct channel *c)
 	return 0;
       }
 
-      rte_update2(c, e->net->n.addr, rte_do_cow(e), e->src);
+      rt_reload_route(c, e);
     }
 
     c->reload_next_rte = NULL;

@@ -578,6 +578,9 @@ struct channel {
   btime last_state_change;		/* Time of last state transition */
 
   struct rtable *in_table;		/* Internal table for received routes */
+  /* Observe accepted pre-policy changes. Return true to hold a new path in
+   * the import table until rt_release_import(), never to delay a withdrawal. */
+  bool (*hold_import)(struct channel *, const net_addr *, struct rte_src *, const rta *old, const rta *new);
   struct event *reload_event;		/* Event responsible for reloading from in_table */
   struct rt_compact_iter compact_reload, compact_feed;
   struct fib_iterator reload_fit;	/* FIB iterator in in_table used during reloading */

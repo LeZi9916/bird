@@ -1,0 +1,129 @@
+/*
+ *	BIRD -- Deferred route import tests
+ *
+ *	Can be freely distributed and used under the terms of the GNU GPL.
+ */
+
+#include "test/birdtest.h"
+#include "test/bt-utils.h"
+#include "nest/protocol.h"
+#include "filter/filter.h"
+
+static uint added, changed, withdrawn;
+
+static bool
+hold_path(struct channel *c UNUSED, const net_addr *n UNUSED, struct rte_src *src UNUSED,
+	  const rta *old, const rta *new)
+{
+  if (!old)
+    added++;
+  else if (new)
+    changed++;
+  else
+    withdrawn++;
+
+  return new && (new->pref > 100);
+}
+
+static void
+send_path(struct channel *c, const net_addr *n, struct rte_src *src, uint pref)
+{
+  rta a = { .source = RTS_BGP, .dest = RTD_BLACKHOLE, .pref = pref };
+  rte_update3(c, n, pref ? rte_get_temp(rta_lookup(&a), src) : NULL, src);
+}
+
+static int
+test_import(bool compact)
+{
+  bt_bird_init();
+  added = changed = withdrawn = 0;
+  pool *p = rp_new(&root_pool, "Import test");
+  struct rtable_config cfg = {
+    .name = "test", .addr_type = NET_IP4, .internal = 1, .gc_threshold = ~0U,
+  };
+  rtable *main = rt_setup(p, &cfg);
+  struct proto proto = { .pool = p, .name = "test" };
+  struct channel c = {
+    .table = main, .proto = &proto, .net_type = NET_IP4,
+    .channel_state = CS_UP, .hold_import = hold_path,
+  };
+  channel_setup_in_table(&c, compact);
+  struct rte_src *src = rt_get_source(&proto, 7);
+  net_addr_ip4 key = NET_ADDR_IP4(ip4_build(192, 0, 2, 0), 24);
+  const net_addr *n = (const net_addr *) &key;
+
+  /* Neither duplicates nor policy reloads are pre-policy changes. */
+  send_path(&c, n, src, 0);
+  send_path(&c, n, src, 100);
+  send_path(&c, n, src, 100);
+  bt_assert(main->rt_count == 1);
+  send_path(&c, n, src, 101);
+  send_path(&c, n, src, 102);
+  bt_assert(rt_reload_channel(&c));
+  bt_assert(!main->rt_count && (c.in_table->rt_count == 1));
+  rt_refresh_begin(c.in_table, &c);
+  send_path(&c, n, src, 102);
+  rt_prune_sync(c.in_table, 0);
+  bt_assert(!main->rt_count && (added == 1) && (changed == 2) && !withdrawn);
+
+  rt_release_import(&c, n, src);
+  bt_assert(main->rt_count == 1);
+  bt_assert(net_find(main, n)->routes->attrs->pref == 102);
+  rt_release_import(&c, n, src);
+  bt_assert(c.stats.imp_updates_accepted == 2);
+
+  /* A deferred path is subject to the policy in effect at release. */
+  send_path(&c, n, src, 103);
+  c.in_filter = FILTER_REJECT;
+  rt_release_import(&c, n, src);
+  bt_assert(!main->rt_count && (c.stats.imp_updates_filtered == 1));
+  c.in_filter = FILTER_ACCEPT;
+  bt_assert(rt_reload_channel(&c) && (main->rt_count == 1));
+
+  /* Do not resurrect a stale or withdrawn path. */
+  send_path(&c, n, src, 104);
+  rt_refresh_begin(c.in_table, &c);
+  rt_release_import(&c, n, src);
+  bt_assert(!main->rt_count);
+  rt_prune_sync(c.in_table, 0);
+  rt_release_import(&c, n, src);
+  bt_assert(!main->rt_count && !c.in_table->rt_count);
+  send_path(&c, n, src, 105);
+  send_path(&c, n, src, 0);
+  send_path(&c, n, src, 0);
+  rt_release_import(&c, n, src);
+  bt_assert(!main->rt_count && !c.in_table->rt_count && (withdrawn == 1));
+  bt_assert(!src->uc);
+
+  /* A change in IGP resolution while held must be seen on release. */
+  struct hostentry he = { .dest = RTD_UNREACHABLE };
+  rta a = { .source = RTS_BGP, .dest = RTD_BLACKHOLE, .pref = 106, .hostentry = &he };
+  rte_update3(&c, n, rte_get_temp(rta_lookup(&a), src), src);
+  rt_release_import(&c, n, src);
+  bt_assert(net_find(main, n)->routes->attrs->dest == RTD_UNREACHABLE);
+  send_path(&c, n, src, 0);
+  bt_assert(!he.uc && !src->uc);
+
+  /* Rejected input never reaches the hook. */
+  c.rx_limit = (struct channel_limit) { .action = PLA_BLOCK, .state = PLS_BLOCKED };
+  uint before = added;
+  send_path(&c, n, src, 100);
+  bt_assert((added == before) && !main->rt_count && !c.in_table->rt_count);
+
+  rfree(c.in_table->rp);
+  rfree(p);
+  bt_bird_cleanup();
+  return 1;
+}
+
+static int t_regular(void) { return test_import(false); }
+static int t_compact(void) { return test_import(true); }
+
+int
+main(int argc, char **argv)
+{
+  bt_init(argc, argv);
+  bt_test_suite(t_regular, "Deferred imports with a full import table");
+  bt_test_suite(t_compact, "Deferred imports with a compact import table");
+  return bt_exit_value();
+}
