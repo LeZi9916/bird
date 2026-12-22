@@ -4260,10 +4260,12 @@ The short form <cf/damping on/ enables enforcement with the default settings.
 	withdrawals. The range is 0 to 1000000 and the default is 500.
 
 	<tag><label id="bgp-damping-limit">limit <m/number/</tag>
-	Bound the number of histories per channel. At the limit BIRD continues
+	Limit admission of new histories per channel. At the limit BIRD continues
 	to update existing histories and accepts new paths under normal
 	import policy without recording new penalties. The range is 1 to
-	16777216 and the default is 100000. BIRD forgets a history when the
+	16777216 and the default is 100000. Lowering the limit leaves existing
+	histories in place. The count can temporarily exceed the new limit
+	until records expire or are cleared. BIRD forgets a history when the
 	penalty falls to half the smallest positive value among <cf/reuse/,
 	<cf/withdraw penalty/ and <cf/change penalty/ (250 by default).
 
@@ -4358,9 +4360,10 @@ direction (re-export of routes to the BGP neighbor):
 	<item><cf/interface range/ if the already existing option is updated to another value.
 </itemize>
 
-<p>Changing only <cf/monitor/ in a <cf/damping/ block preserves the BGP
-session, penalties and deadlines. BIRD applies or releases existing holds
-in batches. Changing an import filter also preserves damping history.
+<p>Changes to <cf/monitor/ and <cf/limit/ in a <cf/damping/ block preserve
+the BGP session, penalties and deadlines. When <cf/monitor/ changes, BIRD
+applies or releases existing holds in batches. Changing an import filter
+also preserves damping history.
 
 <p>Channel options that cause a restart when changed:
 <itemize>
@@ -4374,7 +4377,7 @@ in batches. Changing an import filter also preserves damping history.
 	<item><cf/extended next hop/
 	<item><cf/add paths/
 	<item><cf/import table/
-	<item><cf/damping/ (except <cf/monitor/)
+	<item><cf/damping/ (except <cf/monitor/ and <cf/limit/)
 	<item><cf/export table/
 	<item><cf/igp table/
 	<item><cf/base table/

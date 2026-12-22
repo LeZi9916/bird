@@ -348,6 +348,9 @@ bgp_damping_reconfigure(struct bgp_channel *c, const struct bgp_damping_config *
 
   bool changed = old.monitor != cf->monitor;
   old.monitor = cf->monitor;
+  /* The limit controls admission only. Keep existing penalties and holds
+   * even if the new limit is below the current number of histories. */
+  old.limit = cf->limit;
   if (memcmp(&old, cf, sizeof(old)))
     return false;
 

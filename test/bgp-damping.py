@@ -151,8 +151,8 @@ protocol bgp {name} {{
 }}
 """
 
-    def write(self, policy="all", monitor=False):
-        options = OPTIONS + (" monitor on;" if monitor else "")
+    def write(self, policy="all", monitor=False, limit=100000):
+        options = OPTIONS + f" limit {limit};" + (" monitor on;" if monitor else "")
         v6 = "ipv6 { next hop address 2001:db8::9; import all; export none; import table on;" \
              " damping { " + options + " change penalty 1000; }; };"
         self.config.write_text(
@@ -240,6 +240,7 @@ protocol bgp {name} {{
             check_monitor_switch(self, source)
             check_clear_during_refresh(self, source)
             check_policy_during_refresh(self, source)
+            check_live_limit(self, source)
             check_paths(self, paths)
             check_walk(self, paths)
             check_restart(self, source)
@@ -401,6 +402,34 @@ def check_policy_during_refresh(r, source):
     assert marker in result and omitted not in r.cli(raw)
     assert "No damping history" in r.cli("show bgp damping rfd")
     print("Policy reload during refresh rejected, updated and pruned stale paths correctly")
+
+
+def check_live_limit(r, source):
+    show = "show bgp damping rfd"
+    stats = "show protocols all rfd"
+    main = "show route table master4 protocol rfd all"
+    second = "203.0.113.0/24"
+    r.write(limit=1)
+    r.cli("configure")
+    source.sendall((update(V4) + update(V4, 91)) * 2 + update(second) + update(second, 92))
+    r.expect(main, "BGP.med: 92")
+    assert "1/1 paths, 1 suppressed" in r.cli(stats) and second not in r.cli(show)
+    r.write(limit=2)
+    r.cli("configure")
+    source.sendall((update(second) + update(second, 93)) * 2)
+    r.expect(stats, "2/2 paths, 2 suppressed")
+    r.write(limit=1)
+    r.cli("configure")
+    assert "2/1 paths, 2 suppressed" in r.cli(stats)
+    assert V4 not in r.cli(main) and second not in r.cli(main)
+    assert "Cleared 2" in r.cli("clear bgp damping rfd all")
+    source.sendall(update(second, 94))
+    r.expect(main, "BGP.med: 94")
+    assert "1/1 paths, 0 suppressed" in r.cli(stats)
+    r.cli("clear bgp damping rfd all")
+    r.write()
+    r.cli("configure")
+    print("Live history limit changes preserved the session and existing holds")
 
 
 def check_paths(r, sock):

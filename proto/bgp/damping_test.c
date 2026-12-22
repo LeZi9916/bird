@@ -258,6 +258,46 @@ t_limit(void)
 }
 
 static int
+t_resize(void)
+{
+  struct bgp_damping_config cf = short_config();
+  cf.withdraw_penalty = cf.suppress;
+  cf.limit = 1;
+  setup(cf);
+  announce(1, 0, 1);
+  withdraw(1, 0);
+  announce(1, 0, 2);
+  advance(5 S);
+  cf.limit = 2;
+  bt_assert(bgp_damping_reconfigure(&channel, &cf));
+  config_bgp.damping = cf;
+  announce(2, 0, 1);
+  withdraw(2, 0);
+  announce(2, 0, 2);
+  bt_assert(!channel.c.table->rt_count);
+
+  /* Shrinking must neither evict a hold nor reset its original deadline. */
+  cf.limit = 1;
+  bt_assert(bgp_damping_reconfigure(&channel, &cf));
+  config_bgp.damping = cf;
+  announce(3, 0, 1);
+  withdraw(3, 0);
+  announce(3, 0, 2);
+  bt_assert((channel.c.table->rt_count == 1) && (route_med(3, 0) == 2));
+  advance(15 S);
+  bt_assert((route_med(1, 0) == 2) && !route_med(2, 0));
+  advance(5 S);
+  bt_assert(route_med(2, 0) == 2);
+  advance(10 S);
+  bt_assert(!timers_count(&main_timeloop));
+  withdraw(3, 0);
+  announce(3, 0, 3);
+  bt_assert(!route_med(3, 0));
+  cleanup();
+  return 1;
+}
+
+static int
 t_monitor(void)
 {
   struct bgp_damping_config cf = short_config();
@@ -395,6 +435,7 @@ main(int argc, char **argv)
   bt_test_suite(t_decay, "Exponential decay, hysteresis, duplicates and ADD-PATH isolation");
   bt_test_suite(t_cap, "Maximum suppression, residual penalties and withdrawn paths");
   bt_test_suite(t_limit, "History bounds and withdrawal-only damping");
+  bt_test_suite(t_resize, "Live history limits preserve holds and reuse deadlines");
   bt_test_suite(t_monitor, "Monitor mode never holds or replays routes");
   bt_test_suite(t_reconfigure, "Changing monitor mode during expiry, rescan and shutdown");
   bt_test_suite(t_burst, "Bounded timer batches and late updates");
