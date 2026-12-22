@@ -60,6 +60,7 @@ test_import(bool compact)
   send_path(&c, n, src, 102);
   bt_assert(rt_reload_channel(&c));
   bt_assert(!main->rt_count && (c.in_table->rt_count == 1));
+  bt_assert(c.stats.imp_withdraws_ignored == 1); /* Only the initial withdrawal */
   rt_refresh_begin(c.in_table, &c);
   send_path(&c, n, src, 102);
   rt_prune_sync(c.in_table, 0);

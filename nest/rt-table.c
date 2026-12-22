@@ -1702,7 +1702,12 @@ rte_update2(struct channel *c, const net_addr *n, rte *new, struct rte_src *src)
 	  /* A held replacement must also remove the previously usable path. */
 	  stats->imp_updates_ignored++;
 	  rte_trace_in(D_FILTERS, c, new, "held");
-	  goto drop;
+	  rte_free(new);
+	  nn = net_find(c->table, n);
+	  if (nn && rte_find(nn, src))
+	    rte_recalculate(c, nn, NULL, src);
+	  rte_update_unlock();
+	  return;
 	}
 
       if (!rte_validate(new))
