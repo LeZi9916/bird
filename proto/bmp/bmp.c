@@ -977,9 +977,22 @@ bmp_peer_down(const struct bgp_proto *bgp,
     bmp_peer_down_(p, bgp, err_class, code, subcode, data, length);
 }
 
+/* A failed final write calls the error hook synchronously. Leave teardown
+ * to bmp_shutdown(), as the socket is using msgbuf instead of a TX page. */
+static void
+bmp_termination_err(sock *sk, int err UNUSED)
+{
+  struct bmp_proto *p = sk->data;
+  log(L_WARN "%s: Cannot send BMP termination message", p->p.name);
+}
+
 static void
 bmp_send_termination_msg(struct bmp_proto *p, enum bmp_term_reason reason)
 {
+  /* A pending partial write cannot be replaced by a termination frame. */
+  if (p->sk->tbuf)
+    return;
+
   buffer stream = bmp_default_buffer(p);
 
   bmp_put_common_hdr(&stream, BMP_TERM_MSG, 0);
@@ -989,12 +1002,9 @@ bmp_send_termination_msg(struct bmp_proto *p, enum bmp_term_reason reason)
   bmp_put_u16(&stream, reason);
   bmp_fix_common_hdr(&stream);
 
-  if (p->sk->tbuf)
-    bmp_tx_buffer_free(p, SKIP_BACK(struct bmp_tx_buffer, data[0], p->sk->tbuf));
-
+  p->sk->err_hook = bmp_termination_err;
   p->sk->tbuf = stream.start;
-  if (sk_send(p->sk, stream.pos - stream.start) < 0)
-    log(L_WARN "%s: Cannot send BMP termination message", p->p.name);
+  sk_send(p->sk, stream.pos - stream.start);
   p->sk->tbuf = NULL;
 }
 
