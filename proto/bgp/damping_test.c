@@ -124,6 +124,45 @@ t_config(void)
 }
 
 static int
+t_defaults(void)
+{
+  struct bgp_damping_config cf = bgp_damping_defaults;
+  cf.enabled = true;
+  setup(cf);
+
+  /* At a single instant eleven withdrawals stay below the conservative
+   * threshold. The twelfth reaches it and the configured penalty cap. */
+  announce(1, 0, 1);
+  for (uint i = 0; i < 11; i++)
+  {
+    withdraw(1, 0);
+    announce(1, 0, 1);
+    bt_assert(route_med(1, 0) == 1);
+  }
+  withdraw(1, 0);
+  announce(1, 0, 2);
+  bt_assert(!route_med(1, 0));
+  bt_assert(tm_remains(timers_first(&main_timeloop)) == 3600 S);
+
+  announce(2, 0, 3);
+  withdraw(2, 0);
+  announce(2, 0, 4);
+  bt_assert(tm_remains(timers_first(&main_timeloop)) == 1800 S);
+  advance(1800 S);			/* 1000 -> 250, forget path 2 */
+  bt_assert(tm_remains(timers_first(&main_timeloop)) == 1800 S);
+  advance(1800 S - 1);
+  bt_assert(!route_med(1, 0) && (route_med(2, 0) == 4));
+  advance(1);				/* 12000 -> 750, reuse path 1 */
+  bt_assert(route_med(1, 0) == 2);
+  advance(1426 S);
+  bt_assert(timers_count(&main_timeloop) == 1);
+  advance(1 S);
+  bt_assert(!timers_count(&main_timeloop));
+  cleanup();
+  return 1;
+}
+
+static int
 t_decay(void)
 {
   setup(short_config());
@@ -337,6 +376,7 @@ main(int argc, char **argv)
   bt_bird_init();
   config = config_alloc("");		/* Work-list event logging needs a config */
   bt_test_suite(t_config, "Damping configuration and reachable thresholds");
+  bt_test_suite(t_defaults, "Default suppression, reuse and history lifetime");
   bt_test_suite(t_decay, "Exponential decay, hysteresis, duplicates and ADD-PATH isolation");
   bt_test_suite(t_cap, "Maximum suppression, residual penalties and withdrawn paths");
   bt_test_suite(t_limit, "History bounds and withdrawal-only damping");

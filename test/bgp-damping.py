@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import socket
@@ -153,7 +154,7 @@ protocol bgp {name} {{
         v6 = "ipv6 { next hop address 2001:db8::9; import all; export none; import table on;" \
              " damping { " + options + " change penalty 1000; }; };"
         self.config.write_text(
-            "router id 192.0.2.9;\nlog stderr all;\nprotocol device {}\n"
+            "router id 192.0.2.9;\nprotocol device {}\n"
             + self.session("rfd", "damping { " + options + " };", policy, v6)
             + self.session("plain", "")
             + self.session("observe", "damping { " + OPTIONS + " monitor on; limit 1; };")
@@ -212,7 +213,7 @@ protocol bgp {name} {{
 
     @contextmanager
     def daemon(self):
-        proc = subprocess.Popen([self.binary, "-f", "-c", self.config, "-s", self.control])
+        proc = subprocess.Popen([self.binary, "-d", "-c", self.config, "-s", self.control])
         try:
             wait_for(self.control.exists, bool)
             yield
@@ -417,6 +418,70 @@ def check_restart(r, source):
     print("Graceful session restart reset the old history and pending releases")
 
 
+def check_defaults(r):
+    """Run with the real BGP defaults until the last penalty is forgotten."""
+    v6 = "ipv6 { next hop address 2001:db8::9; import all; export none; import table on; damping on; };"
+    r.config.write_text("router id 192.0.2.9;\nprotocol device {}\n"
+                        + r.session("rfd", "damping on;", v6=v6))
+    show = "show bgp damping rfd"
+    main4 = "show route table master4 protocol rfd all"
+    main6 = "show route table master6 protocol rfd all"
+    once = "203.0.113.0/24"
+    with r.daemon(), peer(r.ports["rfd"]) as source:
+        r.expect("show protocols rfd", "Established")
+        source.sendall(update(V4, 1) + update(V6, 2) + update(OTHER6, 3) + update(once, 4))
+        r.expect(main4, "BGP.med: 4")
+        assert "No damping history" in r.cli(show)
+        start = time.monotonic()
+        # Leave one path withdrawn, two announced and a fourth below the
+        # suppress threshold. Exercise both capped and uncapped decay.
+        source.sendall((update(V4) + update(V4, 11)) * 15 + (update(V6) + update(V6, 12)) * 15
+                       + (update(OTHER6) + update(OTHER6, 13)) * 15 + update(OTHER6)
+                       + update(once) + update(once, 14))
+        r.expect(main4, "BGP.med: 14")
+        stats = r.cli("show protocols all rfd")
+        assert stats.count("suppress 12000, reuse 750") == 2
+        assert stats.count("half life 900 s, max suppress time 3600 s") == 2
+
+        def elapsed():
+            return time.monotonic() - start
+
+        def until(target):
+            while elapsed() < target:
+                source.sendall(packet(4))
+                time.sleep(max(0, min(20, target - elapsed())))
+
+        # The default history floor is 250. The single withdrawal reaches
+        # it at 1800 s, the saturated paths after another log2(3) half-lives
+        # following reuse. Check both sides of each transition.
+        expiry = 3600 + 900 * math.log2(3)
+        for target in (0, 60, 300, 600, 900, 1200, 1500, 1799, 1801, 2100, 2400,
+                       2700, 3000, 3300, 3599, 3601, 3900, 4200, 4500, 4800, expiry - 1, expiry + 1):
+            if target == 3601:
+                r.expect(main4, "BGP.med: 11", timeout=5)
+                r.expect(main6, "BGP.med: 12", timeout=5)
+                print(f"Dual-stack automatic reuse at {elapsed():.3f} s", flush=True)
+                assert 3599.9 <= elapsed() < 3604
+            until(target)
+            history = r.cli(show)
+            t = elapsed()
+            received4, received6 = r.cli(main4), r.cli(main6)
+            assert "BGP.med: 14" in received4 and OTHER6 not in received6
+            assert (V4 in received4) == (target > 3600)
+            assert (V6 in received6) == (target > 3600)
+            assert (once in history) == (target < 1800)
+            for prefix in (V4, V6, OTHER6):
+                if target > expiry:
+                    assert prefix not in history
+                    continue
+                line = next(line for line in history.splitlines() if prefix + " path " in line)
+                penalty = int(re.search(r"penalty (\d+)", line)[1])
+                assert abs(penalty - 12000 * 2 ** (-t / 900)) <= 2, (line, t)
+                assert ("suppressed" in line) == (target < 3600)
+            print(f"{t:.3f} s  {history.strip()}", flush=True)
+    print("Default decay, maximum hold, dual-stack reuse and history collection passed")
+
+
 def check_fib(r, work):
     """Two eBGP sources, an iBGP receiver and an isolated Linux kernel table."""
     if sys.platform != "linux" or socket.if_nameindex() != [(1, "lo")]:
@@ -456,7 +521,6 @@ protocol bgp linkpeer {{
     receiver = Router(r.binary, work)
     a, b = r.ports["observe"], r.ports["multipath"]
     common = """
-log stderr all;
 protocol device {}
 protocol direct connected { ipv4; ipv6; interface "rfdhop"; }
 """
@@ -510,11 +574,15 @@ protocol kernel k6 { kernel table 209; ipv6 { import none; export where source =
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path, help="BIRD build directory")
-    parser.add_argument("--fib", action="store_true", help="run the Linux FIB test under unshare -n")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fib", action="store_true", help="run the Linux FIB test under unshare -n")
+    mode.add_argument("--defaults", action="store_true", help="run the 84-minute default timer test")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="bird-rfd-") as directory:
         router = Router(args.build.resolve() / "bird", Path(directory))
         if args.fib:
             check_fib(router, Path(directory) / "receiver")
+        elif args.defaults:
+            check_defaults(router)
         else:
             router.run()
