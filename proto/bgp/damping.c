@@ -499,7 +499,11 @@ damping_continue(cli *cli)
   if (q->clear)
     cli_printf(cli, 26, "Cleared %u damping record%s", q->matched, q->matched == 1 ? "" : "s");
   else
-    cli_printf(cli, 0, q->matched ? "" : "No damping history");
+  {
+    if (!q->matched)
+      cli_printf(cli, -1029, "No damping history");
+    cli_printf(cli, 0, "");
+  }
   damping_cleanup(cli);
 }
 

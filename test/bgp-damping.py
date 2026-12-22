@@ -341,7 +341,8 @@ def check_monitor_switch(r, source):
     r.cli("clear bgp damping rfd all", restricted=True, expected_error=8007)
     assert r.cli(show + " all").count("suppressed") == 2
     assert "Cleared 2" in r.cli("clear bgp damping rfd all")
-    assert "No damping history" in r.cli(show)
+    # birdc and birdcl hide text on the terminating 0000 line.
+    assert r.cli(show).startswith("1029-No damping history\n")
     r.expect(main4, "BGP.med: 61")
     r.expect(main6, "BGP.med: 63")
     print("Live monitoring changes preserved both histories and the original TCP session")
