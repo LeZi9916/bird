@@ -1478,6 +1478,14 @@ bgp_handle_graceful_restart(struct bgp_proto *p)
       rt_refresh_end(c->c.table, &c->c);
     }
 
+    /* The import table is discarded on transition to CS_START. Do not
+     * carry old path IDs or pending releases into the next session. */
+    if (c->damping)
+    {
+      bgp_damping_stop(c);
+      bgp_damping_start(c);
+    }
+
     /* Reset bucket and prefix tables */
     if (c->pace)
       bgp_pace_reset(c);
@@ -2677,6 +2685,9 @@ bgp_channel_start(struct channel *C)
   if (c->cf->import_table)
     channel_setup_in_table(C, c->cf->import_table == BGP_IMPORT_COMPACT);
 
+  if (c->cf->damping.enabled)
+    bgp_damping_start(c);
+
   if (c->cf->export_table)
     channel_setup_out_table(C);
 
@@ -2743,6 +2754,9 @@ bgp_channel_shutdown(struct channel *C)
 
   if (c->pace)
     bgp_pace_stop(c);
+
+  if (c->damping)
+    bgp_damping_stop(c);
 
   c->next_hop_addr = IPA_NONE;
   c->link_addr = IPA_NONE;
@@ -3088,6 +3102,25 @@ bgp_postconfig(struct proto_config *CF)
     if (cc->secondary && !cc->c.table->sorted)
       cf_error("BGP with secondary option requires sorted table");
 
+    if (cc->import_table == BGP_IMPORT_UNSET)
+      cc->import_table = cc->damping.enabled ? BGP_IMPORT_COMPACT : 0;
+
+    if (cc->damping.enabled)
+    {
+      if (interior)
+	cf_error("Route damping requires an external BGP neighbor outside the confederation");
+
+      if ((cc->afi != BGP_AF_IPV4) && (cc->afi != BGP_AF_IPV6))
+	cf_error("Route damping requires IPv4 or IPv6 unicast");
+
+      if (!cc->import_table)
+	cf_error("Route damping requires an import table");
+
+      const char *err = bgp_damping_validate(&cc->damping);
+      if (err)
+	cf_error("%s", err);
+    }
+
     if ((cc->import_table == BGP_IMPORT_COMPACT) &&
 	(cc->afi != BGP_AF_IPV4) && (cc->afi != BGP_AF_IPV6))
       cf_error("Compact BGP import tables require IPv4 or IPv6 unicast");
@@ -3255,6 +3288,7 @@ bgp_channel_reconfigure(struct channel *C, struct channel_config *CC, int *impor
       (new->ext_next_hop != old->ext_next_hop) ||
       (new->add_path != old->add_path) ||
       (new->export_pacing != old->export_pacing) ||
+      memcmp(&new->damping, &old->damping, sizeof(new->damping)) ||
       (new->import_table != old->import_table) ||
       (new->export_table != old->export_table) ||
       (TABLE(new, igp_table_ip4) != TABLE(old, igp_table_ip4)) ||
@@ -3725,6 +3759,9 @@ bgp_show_proto_info(struct proto *P)
 
       if (c->c.channel != &channel_bgp)
 	continue;
+
+      if (c->damping)
+	bgp_damping_info(c);
 
       if (p->gr_active_num)
 	cli_msg(-1006, "    Neighbor GR:    %s", bgp_gr_states[c->gr_active]);

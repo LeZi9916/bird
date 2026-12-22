@@ -40,6 +40,7 @@ CF_KEYWORDS(BGP, LOCAL, NEIGHBOR, AS, HOLD, TIME, CONNECT, RETRY, KEEPALIVE,
 	BGP_PMSI_TUNNEL, PACING, COMPACT)
 
 CF_KEYWORDS(KEY, KEYS, SECRET, DEPRECATED, PREFERRED, ALGORITHM, CMAC, AES128)
+CF_KEYWORDS(DAMPING, HALF, LIFE, REUSE, SUPPRESS, WITHDRAW, PENALTY, MONITOR)
 
 %type <i> bgp_nh bgp_llnh bgp_auth_type bgp_role_name tcp_ao_algorithm
 %type <i32> bgp_afi
@@ -406,6 +407,8 @@ bgp_channel_start: bgp_afi
     BGP_CC->min_llgr_time = ~0U; /* undefined */
     BGP_CC->max_llgr_time = ~0U; /* undefined */
     BGP_CC->aigp = 0xff;	/* undefined */
+    BGP_CC->import_table = BGP_IMPORT_UNSET;
+    BGP_CC->damping = bgp_damping_defaults;
   }
 };
 
@@ -422,6 +425,22 @@ bgp_llnh:
  ;
 
 bgp_lladdr: SELF | DROP | IGNORE;
+
+bgp_damping_item:
+   HALF LIFE expr          { BGP_CC->damping.half_life = $3; }
+ | REUSE expr              { BGP_CC->damping.reuse = $2; }
+ | SUPPRESS expr           { BGP_CC->damping.suppress = $2; }
+ | MAX SUPPRESS TIME expr  { BGP_CC->damping.max_suppress = $4; }
+ | WITHDRAW PENALTY expr   { BGP_CC->damping.withdraw_penalty = $3; }
+ | CHANGE PENALTY expr     { BGP_CC->damping.change_penalty = $3; }
+ | LIMIT expr              { BGP_CC->damping.limit = $2; }
+ | MONITOR bool            { BGP_CC->damping.monitor = $2; }
+ ;
+
+bgp_damping_opts:
+   /* empty */
+ | bgp_damping_opts bgp_damping_item ';'
+ ;
 
 bgp_channel_item:
    channel_item
@@ -455,6 +474,8 @@ bgp_channel_item:
  | IGNORE OTC bool { BGP_CC->ignore_otc = $3; }
  | IMPORT TABLE bool { BGP_CC->import_table = $3; }
  | IMPORT TABLE COMPACT { BGP_CC->import_table = BGP_IMPORT_COMPACT; }
+ | DAMPING bool { BGP_CC->damping.enabled = $2; }
+ | DAMPING '{' bgp_damping_opts '}' { BGP_CC->damping.enabled = 1; }
  | EXPORT TABLE bool { BGP_CC->export_table = $3; }
  | EXPORT PACING bool { BGP_CC->export_pacing = $3; }
  | AIGP bool { BGP_CC->aigp = $2; BGP_CC->aigp_originate = 0; }

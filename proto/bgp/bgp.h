@@ -582,6 +582,7 @@ struct bgp_parse_state {
 #define BGP_MAX_MESSAGE_LENGTH	4096
 #define BGP_MAX_EXT_MSG_LENGTH	65535
 #define BGP_IMPORT_COMPACT 2
+#define BGP_IMPORT_UNSET 0xff
 
 #define BGP_PACE_HIGH		(1024 * 1024)
 #define BGP_PACE_LOW		(BGP_PACE_HIGH / 2)
@@ -747,6 +748,7 @@ extern const struct bgp_damping_config bgp_damping_defaults;
 const char *bgp_damping_validate(const struct bgp_damping_config *cf);
 void bgp_damping_start(struct bgp_channel *c);
 void bgp_damping_stop(struct bgp_channel *c);
+void bgp_damping_info(struct bgp_channel *c);
 
 int bgp_rte_better(struct rte *, struct rte *);
 int bgp_rte_mergable(rte *pri, rte *sec);

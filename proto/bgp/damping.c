@@ -7,6 +7,7 @@
 #include <math.h>
 
 #include "nest/bird.h"
+#include "nest/cli.h"
 #include "nest/protocol.h"
 #include "lib/heap.h"
 #include "proto/bgp/bgp.h"
@@ -295,4 +296,18 @@ bgp_damping_stop(struct bgp_channel *c)
   c->c.hold_import = NULL;
   rfree(c->damping->pool);
   c->damping = NULL;
+}
+
+void
+bgp_damping_info(struct bgp_channel *c)
+{
+  const struct bgp_damping_config *cf = &c->cf->damping;
+  struct bgp_damping *d = c->damping;
+  cli_msg(-1006, "    Route damping:    %s, half life %u s, max suppress time %u s",
+	  cf->monitor ? "monitor" : "on", cf->half_life, cf->max_suppress);
+  cli_msg(-1006, "      Penalties:      withdraw %u, change %u, suppress %u, reuse %u",
+	  cf->withdraw_penalty, cf->change_penalty, cf->suppress, cf->reuse);
+  cli_msg(-1006, "      History:        %u/%u paths, %u %s, %lu suppressions, %lu skipped",
+	  d->history.count, cf->limit, d->suppressed,
+	  cf->monitor ? "would suppress" : "suppressed", d->suppressions, d->skipped);
 }
